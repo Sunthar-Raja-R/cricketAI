@@ -50,15 +50,18 @@ def _match_context(matches: pd.DataFrame, reference: str) -> pd.DataFrame:
         return matches
     date = re.search(r"\b\d{4}-\d{2}-\d{2}\b", reference)
     selected = matches.copy()
-    match_id = re.search(r"\bmatch[_\s-]*id\s*[:#=]?\s*(\d+)\b", reference, re.IGNORECASE)
+    match_ids = list(re.finditer(r"\bmatch[_\s-]*id\s*[:#=]?\s*(\d+)\b", reference, re.IGNORECASE))
+    match_id = match_ids[-1] if match_ids else None
     if match_id and "match_id" in selected:
         id_matches = selected[selected["match_id"].astype(str).eq(match_id.group(1))]
         if not id_matches.empty:
             selected = id_matches
-    if date:
+    # A match ID is the strongest fixture key; older dates and team names in chat
+    # history must not override it on a follow-up question.
+    if date and not match_id:
         selected = selected[selected["date"].astype(str).str[:10].eq(date.group(0))]
 
-    team_names = _mentioned_teams(matches, reference)
+    team_names = [] if match_id else _mentioned_teams(matches, reference)
     if len(team_names) >= 2:
         selected = selected[
             selected.apply(
@@ -125,6 +128,15 @@ def _context_prompt(
     history_text = _recent_turns(history)
     reference = f"{history_text}\n{question}"
     query = question.casefold()
+    # Explicit details in the current question must not be narrowed by teams from older turns.
+    question_teams = _mentioned_teams(matches, question)
+    has_current_fixture_reference = (
+        bool(re.search(r"\b\d{4}-\d{2}-\d{2}\b", question))
+        or bool(re.search(r"\bmatch[_\s-]*id\s*[:#=]?\s*\d+\b", question, re.IGNORECASE))
+        or len(question_teams) >= 2
+    )
+    if has_current_fixture_reference:
+        reference = question
 
     season_winner_question = "ipl" in query and bool(re.search(
         r"\b(?:who|which team)\b.{0,50}\b(?:won|winner|champion|champions)\b|"
@@ -175,7 +187,7 @@ QUESTION:\n{question}
         over_summary = summarize_overs(match_deliveries)
         include_ball_by_ball = any(term in query for term in ("ball by ball", "ball-by-ball", "ballbyball"))
         if len(candidates) > 1:
-            selection_note = "Several matches match those details. Ask the user for the date before giving match statistics."
+            selection_note = "Several fixtures match those details. List each matching fixture and its result from the supplied records, then ask which teams or match_id the user wants in detail. Do not claim the date has no matches."
         elif unique_match.empty:
             selection_note = "No unique match was identified. Ask for a date, both teams, or whether the user means the IPL 2026 final. Do not say the statistics are absent from the dataset."
         else:
@@ -210,7 +222,7 @@ QUESTION:\n{question}
             match_ids = set(unique_match["match_id"].astype(str)) if not unique_match.empty and "match_id" in unique_match else set()
             match_innings = innings[innings["match_id"].astype(str).isin(match_ids)] if innings is not None and match_ids else pd.DataFrame()
             if len(candidates) > 1:
-                note = "Multiple fixtures match these details. Ask which date the user means; do not choose one."
+                note = "Multiple fixtures match these details. State their teams and results from the supplied records, then ask which fixture the user means. Do not ask for a date if one was already supplied."
             elif unique_match.empty:
                 note = "No match record matches these details. Say the result is not present in the loaded IPL 2026 records."
             else:
@@ -237,8 +249,8 @@ QUESTION:\n{question}
 
     match_specific = any(term in query for term in ("this match", "that match", "in this match", "which match", "match on", "match between")) or (
         "match" in query and any(term in query for term in ("six", "player of the match", "most runs", "highest score", "scorecard"))
-    )
-    ambiguous_match = match_selected and match_specific and not has_date and len(selected_matches) > 1
+    ) or ("match" in query and (has_date or has_match_id or len(question_teams) >= 2))
+    ambiguous_match = match_selected and match_specific and len(selected_matches) > 1
     if ambiguous_match:
         selected_ids = set()
 
@@ -291,7 +303,7 @@ QUESTION:\n{question}
 
     source_note = _csv_text(metadata, limit=1) if metadata is not None else "Cricsheet IPL 2026 source metadata unavailable."
     if ambiguous_match:
-        match_hint = "Several IPL 2026 matches match the named teams; ask which date or fixture the user means before giving a match-specific statistic."
+        match_hint = "Several IPL 2026 fixtures match the supplied details. Briefly list each matching fixture and its result, then ask which teams or match_id the user wants to explore. Do not claim the date has no matches or ask for a date already supplied."
     elif not match_selected and match_specific:
         match_hint = "No unique match was identified from the question or recent conversation; ask the user which match they mean."
     else:
@@ -301,7 +313,7 @@ QUESTION:\n{question}
 
 Answer factual questions with exact supplied values. For match-specific questions, cite the date, teams, innings or match_id used. The match_batting table already contains per-player match totals, so determine most sixes by comparing its sixes column for the identified match. Use player_of_match from the match table for the award. Do not recalculate or guess a missing value.
 
-For strategy questions, make useful conditional recommendations grounded in team/player/bowling/venue evidence. Explain the evidence, identify uncertainty (pitch, toss, injuries, and live form are not supplied), and never promise a win or present a prediction as certain. Separate measured facts from your tactical judgment. If the match or stat is not represented, say what is missing and ask one concise clarification where needed.
+For over or delivery questions, use the supplied delivery rows for the identified match, innings, and over. If matching delivery rows are present, describe what happened from those rows and never claim ball-by-ball data is missing. For strategy questions, make useful conditional recommendations grounded in team/player/bowling/venue evidence. Explain the evidence, identify uncertainty (pitch, toss, injuries, and live form are not supplied), and never promise a win or present a prediction as certain. Separate measured facts from your tactical judgment. If the match or stat is not represented, say what is missing and ask one concise clarification where needed.
 
 The CSV statistics are season-derived from the Cricsheet archive, not live data. Preserve the distinction between batter runs and team runs, batter balls faced and legal balls, and wickets credited to a bowler versus other dismissals. Do not infer omitted records. Keep answers clear and concise.
 
