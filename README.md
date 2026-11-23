@@ -30,6 +30,10 @@ Streamlit prints the local URL, usually `http://localhost:8501`.
 
 The analyst requires Gemini; it does not return locally generated substitute answers when Gemini is unavailable.
 
+The analyst is implemented as a structured vector RAG pipeline. `cricket_assistant/rag_retriever.py` embeds CSV evidence with Gemini's `gemini-embedding-001`, retrieves by cosine similarity, applies exact match/date/innings/over filters, and supplies the retrieved evidence to Gemini for generation. Embeddings are cached under `.rag_cache/`. LangChain and an external vector database are not required.
+
+Set `GEMINI_EMBEDDING_MODEL` to override the embedding model when Google enables a different embedding model for the API key.
+
 1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey). The Gemini Developer API offers a free tier for selected models, subject to availability and quotas. Review the [current pricing and terms](https://ai.google.dev/gemini-api/docs/pricing); Google may use free-tier inputs and outputs to improve its products, so do not send private data.
 2. Add the key to `.env` as `GEMINI_API_KEY=...`, or configure `GEMINI_API_KEY` in Streamlit secrets.
 3. The default model is `gemini-3.8-flash`. Set `GEMINI_MODEL` to another model enabled for your API key if needed.

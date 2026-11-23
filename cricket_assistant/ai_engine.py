@@ -6,6 +6,7 @@ import re
 import pandas as pd
 
 from cricket_assistant.data_store import summarize_overs
+from cricket_assistant.rag_retriever import RagRetriever
 
 
 MAX_CONTEXT_ROWS = 40
@@ -124,6 +125,8 @@ def _context_prompt(
     match_batting: pd.DataFrame | None,
     match_bowling: pd.DataFrame | None,
     metadata: pd.DataFrame | None,
+    embedding_client: object | None = None,
+    embedding_model: str = "gemini-embedding-001",
 ) -> str:
     history_text = _recent_turns(history)
     reference = f"{history_text}\n{question}"
@@ -138,6 +141,27 @@ def _context_prompt(
     if has_current_fixture_reference:
         reference = question
 
+    retriever = RagRetriever({
+        "matches": matches,
+        "innings": innings,
+        "deliveries": deliveries,
+        "players": players,
+        "bowlers": bowlers,
+        "fielding": fielding,
+        "team_stats": teams,
+        "match_batting": match_batting,
+        "match_bowling": match_bowling,
+        "dataset_metadata": metadata,
+    })
+    delivery_limit = 300 if any(term in query for term in ("ball by ball", "ball-by-ball", "ballbyball")) else 60
+    retrieved_context = retriever.context(
+        reference,
+        per_source=8,
+        delivery_limit=delivery_limit,
+        embedding_client=embedding_client,
+        embedding_model=embedding_model,
+    )
+
     season_winner_question = "ipl" in query and bool(re.search(
         r"\b(?:who|which team)\b.{0,50}\b(?:won|winner|champion|champions)\b|"
         r"\b(?:winner|champion|champions)\b.{0,50}\bipl\b",
@@ -148,11 +172,13 @@ def _context_prompt(
         final = playoffs.sort_values("date").tail(1) if not playoffs.empty else pd.DataFrame()
         final_id = set(final["match_id"].astype(str)) if not final.empty and "match_id" in final else set()
         final_innings = innings[innings["match_id"].astype(str).isin(final_id)] if innings is not None and final_id else pd.DataFrame()
-        return f"""You are Boundary, an IPL 2026 analyst. Answer the user's season-winner question using only the final match record below.
+        return f"""You are Boundary, an IPL 2026 analyst using retrieval-augmented generation. Answer the user's season-winner question using only the retrieved evidence and final match record below. Do not use cricket facts from model memory.
 
 State the champion and the final opponent/result. The result field identifies the winning team. Do not confuse the league-stage points leader with the IPL champion. If no playoff final record is supplied, say the winner cannot be confirmed from these records.
 
 SOURCE:\n{_csv_text(metadata, limit=1)}
+
+RETRIEVED EVIDENCE:\n{retrieved_context}
 
 IPL 2026 FINAL:\n{_csv_text(final, limit=1)}
 
@@ -193,7 +219,7 @@ QUESTION:\n{question}
         else:
             selection_note = "The selected match has full innings, batting, bowling, over, and delivery records. Answer from those records; do not claim those statistics are missing."
         delivery_section = f"\nBALL-BY-BALL DELIVERIES:\n{_csv_text(match_deliveries, limit=300)}" if include_ball_by_ball else ""
-        return f"""You are Boundary, an IPL 2026 match analyst. The user is asking for a complete match-statistics report, not only the winner.
+        return f"""You are Boundary, an IPL 2026 match analyst using retrieval-augmented generation. The user is asking for a complete match-statistics report, not only the winner. Use the retrieved evidence as the primary source and do not use facts from model memory.
 
 {selection_note}
 For a selected match, report the match header and result, each innings total, complete batting scorecards, complete bowling figures, and over-by-over scoring. Include runs, dismissals, balls, fours, sixes, extras, dot balls, economy, wickets, and player of the match when present. Use only supplied records and preserve their values. Do not replace available scorecards with a statement that the data is missing. If the user explicitly asks ball by ball, use the delivery table as well.
@@ -207,6 +233,8 @@ FULL BATTING SCORECARD:\n{_csv_text(match_batting_rows, limit=50)}
 FULL BOWLING FIGURES:\n{_csv_text(match_bowling_rows, limit=50)}
 
 OVER-BY-OVER SUMMARY:\n{_csv_text(over_summary, limit=80)}{delivery_section}
+
+RETRIEVED EVIDENCE:\n{retrieved_context}
 
 QUESTION:\n{question}
 """
@@ -227,11 +255,13 @@ QUESTION:\n{question}
                 note = "No match record matches these details. Say the result is not present in the loaded IPL 2026 records."
             else:
                 note = "Use the result field in the single matching record to identify the winner and margin."
-            return f"""You are Boundary, an IPL 2026 analyst. Answer this match-result question from the records below only.
+            return f"""You are Boundary, an IPL 2026 analyst using retrieval-augmented generation. Answer this match-result question from the retrieved evidence and records below only. Do not use facts from model memory.
 
 {note} Keep the answer to one or two sentences. Do not use unrelated season leaders or infer a result.
 
 MATCH RECORD:\n{_csv_text(candidates, limit=6)}
+
+RETRIEVED EVIDENCE:\n{retrieved_context}
 
 INNINGS:\n{_csv_text(match_innings, limit=2)}
 
@@ -309,7 +339,7 @@ QUESTION:\n{question}
     else:
         match_hint = "Use the match rows only when they identify the requested game; do not treat a recent match as the requested match without evidence."
 
-    return f"""You are Boundary, an IPL 2026 cricket analyst. Answer using only the supplied IPL 2026 CSV records and the recent conversation.
+    return f"""You are Boundary, an IPL 2026 cricket analyst using retrieval-augmented generation. Answer using only the retrieved evidence, supplied IPL 2026 CSV records, and recent conversation. Do not use cricket facts from model memory.
 
 Answer factual questions with exact supplied values. For match-specific questions, cite the date, teams, innings or match_id used. The match_batting table already contains per-player match totals, so determine most sixes by comparing its sixes column for the identified match. Use player_of_match from the match table for the award. Do not recalculate or guess a missing value.
 
@@ -324,6 +354,8 @@ MATCH SELECTION NOTE:\n{match_hint}
 RECENT CONVERSATION:\n{history_text}
 
 MATCH SUMMARIES:\n{_csv_text(selected_matches, limit=74)}
+
+RETRIEVED EVIDENCE:\n{retrieved_context}
 
 INNINGS TOTALS FOR IDENTIFIED MATCH:\n{_csv_text(selected_innings, limit=20)}
 
@@ -368,6 +400,7 @@ def answer_question(
     from google.genai import types
 
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    embedding_model = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
     timeout_ms = max(1_000, min(int(os.getenv("GEMINI_TIMEOUT_MS", "15000")), 120_000))
     client = genai.Client(
         api_key=api_key,
@@ -384,6 +417,8 @@ def answer_question(
     prompt = _context_prompt(
         question, matches, players, bowlers if bowlers is not None else pd.DataFrame(), history,
         innings, deliveries, fielding, teams, match_batting, match_bowling, metadata,
+        embedding_client=client,
+        embedding_model=embedding_model,
     )
     response = client.models.generate_content(model=model, contents=prompt)
     text = (response.text or "").strip()

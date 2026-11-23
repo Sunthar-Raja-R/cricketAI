@@ -3,5 +3,6 @@ __pycache__/
 .venv/
 .env
 .streamlit/secrets.toml
+.rag_cache/
 data/chat_history.csv
 .DS_Store

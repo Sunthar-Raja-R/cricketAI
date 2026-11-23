@@ -76,6 +76,19 @@ If no key is configured, the model returns an empty response, or the API/network
 
 Gemini can still make reasoning mistakes. The application sends structured records to improve grounding, but model-generated natural language is not a substitute for checking important decisions against the CSV source data. The season files are not a live feed and contain no injury, pitch, or current-availability information.
 
+## Retrieval-augmented generation pipeline
+
+The analyst uses an explicit vector RAG pipeline implemented in `cricket_assistant/rag_retriever.py`:
+
+1. Every row from the IPL CSV tables is converted into a searchable evidence document. Delivery rows are grouped by match, innings, and over so one retrieved document contains the complete over.
+2. Gemini's `gemini-embedding-001` model converts evidence documents and the question into dense vectors. The vectors are ranked with cosine similarity.
+3. The embedding matrix is cached under `.rag_cache/` using a corpus fingerprint, so it is reused across questions and rebuilt only when the CSV corpus changes.
+4. Exact metadata filters for `match_id`, date, innings, and over narrow the candidate set before ranking. Delivery overs are converted from the user's one-based numbering to Cricsheet's zero-based storage.
+5. The highest-ranked evidence rows are inserted into the Gemini prompt.
+6. Gemini generates the answer from the retrieved evidence; it is instructed not to use cricket facts from model memory.
+
+This is structured vector RAG. It does not use LangChain or an external vector database; the application owns indexing, caching, filtering, ranking, and prompt assembly, while Gemini performs both embedding and generation.
+
 ## Run the app
 
 Requirements: Python 3.10 or newer.
