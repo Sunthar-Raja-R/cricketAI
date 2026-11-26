@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import urllib.request
 import zipfile
@@ -11,8 +10,12 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-
 ROOT = Path(__file__).resolve().parents[1]
+import sys
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from cricket_assistant.data_store import replace_dataset
+
 DATA_DIR = ROOT / "data"
 SOURCE_URL = "https://cricsheet.org/downloads/ipl_json.zip"
 SEASON = "2026"
@@ -35,13 +38,6 @@ def _read_archive(archive_path: Path | None) -> zipfile.ZipFile:
     request = urllib.request.Request(SOURCE_URL, headers={"User-Agent": "BoundaryIPLDataImporter/1.0"})
     with urllib.request.urlopen(request, timeout=60) as response:
         return zipfile.ZipFile(BytesIO(response.read()))
-
-
-def _write_csv(filename: str, fields: list[str], rows: list[dict[str, Any]]) -> None:
-    with (DATA_DIR / filename).open("w", newline="", encoding="utf-8") as output:
-        writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def _overs(legal_balls: int) -> float:
@@ -77,12 +73,24 @@ def _parse_matches(archive: zipfile.ZipFile) -> list[tuple[str, dict[str, Any]]]
     return sorted(matches, key=lambda item: (item[1]["info"]["dates"][0], item[0]))
 
 
-def build_csvs(matches: list[tuple[str, dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+def build_tables(matches: list[tuple[str, dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
     summaries: list[dict[str, Any]] = []
     innings_rows: list[dict[str, Any]] = []
     delivery_rows: list[dict[str, Any]] = []
     match_batting_rows: list[dict[str, Any]] = []
     match_bowling_rows: list[dict[str, Any]] = []
+    playoff_candidates = []
+    for playoff_id, playoff_match in matches:
+        playoff_info = playoff_match.get("info", {})
+        if playoff_info.get("event", {}).get("match_number") is None:
+            dates = playoff_info.get("dates", [])
+            playoff_candidates.append((str(dates[0]) if dates else "", str(playoff_id)))
+    playoff_candidates.sort()
+    playoff_names = ["Semifinal 1", "Eliminator", "Semifinal 2", "Final"]
+    playoff_stage_by_id = (
+        {match_id: stage for (_, match_id), stage in zip(playoff_candidates, playoff_names)}
+        if len(playoff_candidates) == len(playoff_names) else {}
+    )
     batting: dict[tuple[str, str], dict[str, Any]] = defaultdict(lambda: {"matches": set(), "innings": set(), "runs": 0, "balls": 0, "fours": 0, "sixes": 0, "scores": defaultdict(int), "outs": set()})
     bowling: dict[tuple[str, str], dict[str, Any]] = defaultdict(lambda: {"matches": set(), "innings": set(), "balls": 0, "runs": 0, "wickets": 0, "figures": defaultdict(lambda: [0, 0])})
     fielding: dict[tuple[str, str], dict[str, Any]] = defaultdict(lambda: {"matches": set(), "catches": 0, "stumpings": 0, "run_outs": 0})
@@ -93,7 +101,7 @@ def build_csvs(matches: list[tuple[str, dict[str, Any]]]) -> dict[str, list[dict
         date = str(info["dates"][0])
         teams = info.get("teams", [])
         is_league_match = info.get("event", {}).get("match_number") is not None
-        stage = "League" if is_league_match else "Playoffs"
+        stage = "League" if is_league_match else playoff_stage_by_id.get(str(match_id), "Playoffs")
         player_of_match = ", ".join(info.get("player_of_match", []))
         innings_summaries = []
         nrr_balls_by_team: dict[str, int] = {}
@@ -321,20 +329,15 @@ def build_csvs(matches: list[tuple[str, dict[str, Any]]]) -> dict[str, list[dict
         team_rows.append({**{"team": team}, **stats, "net_run_rate": round(scoring_rate - conceded_rate, 3)})
 
     return {
-        "matches.csv": summaries,
-        "players.csv": player_rows,
-        "bowlers.csv": bowler_rows,
-        "innings.csv": innings_rows,
-        "deliveries.csv": delivery_rows,
-        "fielding_stats.csv": fielding_rows,
-        "team_stats.csv": team_rows,
-        "match_batting.csv": match_batting_rows,
-        "match_bowling.csv": match_bowling_rows,
+        "matches": summaries, "batters": player_rows, "bowlers": bowler_rows,
+        "innings": innings_rows, "deliveries": delivery_rows,
+        "fielding_stats": fielding_rows, "team_stats": team_rows,
+        "match_batting": match_batting_rows, "match_bowling": match_bowling_rows,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Import real 2026 IPL data from Cricsheet into CSV files.")
+    parser = argparse.ArgumentParser(description="Import IPL data from Cricsheet into the SQLite database.")
     parser.add_argument("--archive", type=Path, help="Use an existing Cricsheet IPL JSON zip instead of downloading it.")
     args = parser.parse_args()
 
@@ -342,23 +345,15 @@ def main() -> None:
         matches = _parse_matches(archive)
     if not matches:
         raise RuntimeError("The Cricsheet IPL archive contained no 2026 matches.")
-    tables = build_csvs(matches)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    contracts = {
-        "matches.csv": MATCH_FIELDS, "players.csv": PLAYER_FIELDS, "bowlers.csv": BOWLER_FIELDS,
-        "innings.csv": INNINGS_FIELDS, "deliveries.csv": DELIVERY_FIELDS,
-        "fielding_stats.csv": FIELDING_FIELDS, "team_stats.csv": TEAM_FIELDS,
-        "match_batting.csv": MATCH_BATTING_FIELDS, "match_bowling.csv": MATCH_BOWLING_FIELDS,
-    }
-    for filename, fields in contracts.items():
-        _write_csv(filename, fields, tables[filename])
+    tables = build_tables(matches)
     dates = [str(match[1]["info"]["dates"][0]) for match in matches]
-    _write_csv("dataset_metadata.csv", METADATA_FIELDS, [{
+    metadata = [{
         "season": SEASON, "source": SOURCE_URL,
         "retrieved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "matches": len(matches), "first_match": min(dates), "last_match": max(dates),
-    }])
-    print(f"Imported {len(matches)} IPL {SEASON} matches and {len(tables['deliveries.csv'])} ball-by-ball records from Cricsheet.")
+    }]
+    replace_dataset(tables, metadata)
+    print(f"Imported {len(matches)} IPL {SEASON} matches and {len(tables['deliveries'])} ball-by-ball records into the SQLite database.")
 
 
 if __name__ == "__main__":

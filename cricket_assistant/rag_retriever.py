@@ -9,6 +9,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from cricket_assistant.data_store import load_cached_vectors, save_cached_vectors
+
 import numpy as np
 import pandas as pd
 
@@ -40,7 +42,7 @@ class RagRetriever:
             if frame is None or frame.empty:
                 continue
             rows: list[dict[str, object]]
-            if source == "deliveries" and {"match_id", "innings", "over"}.issubset(frame.columns):
+            if source in {"deliveries", "api_deliveries"} and {"match_id", "innings", "over"}.issubset(frame.columns):
                 rows = []
                 grouped = frame.groupby(
                     ["match_id", "date", "innings", "batting_team", "bowling_team", "over"],
@@ -93,24 +95,96 @@ class RagRetriever:
         if innings and "innings" in document.row and str(document.row.get("innings")) != innings:
             return False
         over = self._identifier(query, r"\bover(?:_number)?\s*(?:number\s*)?(?:#|no\.?\s*)?(\d+)\b")
-        if over and document.source == "deliveries":
+        if over and document.source in {"deliveries", "api_deliveries"}:
             if str(document.row.get("over", "")) != str(int(over) - 1):
                 return False
         return True
 
+    @staticmethod
+    def _player_group(query: str) -> str | None:
+        batting = bool(re.search(r"\b(batters?|batsmen|batsman|batting)\b", query, re.I))
+        bowling = bool(re.search(r"\b(bowlers?|bowling)\b", query, re.I))
+        all_players = bool(re.search(r"\b(players?|squad|roster|team members)\b", query, re.I))
+        if batting and bowling:
+            return "all"
+        if batting:
+            return "batters"
+        if bowling:
+            return "bowlers"
+        return "all" if all_players else None
+
+    def _team_name(self, query: str) -> str | None:
+        aliases = {
+            "Chennai Super Kings": ("CSK", "Chennai"),
+            "Delhi Capitals": ("DC", "Delhi"),
+            "Gujarat Titans": ("GT", "Gujarat"),
+            "Kolkata Knight Riders": ("KKR", "Kolkata"),
+            "Lucknow Super Giants": ("LSG", "Lucknow"),
+            "Mumbai Indians": ("MI", "Mumbai"),
+            "Punjab Kings": ("PBKS", "Kings XI Punjab", "KXIP", "Punjab"),
+            "Rajasthan Royals": ("RR", "Rajasthan"),
+            "Royal Challengers Bengaluru": ("RCB", "Royal Challengers Bangalore", "Bengaluru", "Bangalore"),
+            "Sunrisers Hyderabad": ("SRH", "Hyderabad"),
+        }
+        known_teams = {
+            str(document.row.get("team", ""))
+            for document in self.documents
+            if document.source in {"batters", "bowlers", "api_roster"} and document.row.get("team")
+        }
+        for team in sorted(known_teams, key=len, reverse=True):
+            if re.search(rf"(?<![\w]){re.escape(team)}(?![\w])", query, re.I):
+                return team
+            if any(re.search(rf"\b{re.escape(alias)}\b", query, re.I) for alias in aliases.get(team, ())):
+                return team
+        return None
+
+    def _team_names(self, query: str) -> list[str]:
+        """Return every distinct known team explicitly named in a query."""
+        aliases = {
+            "Chennai Super Kings": ("CSK", "Chennai"),
+            "Delhi Capitals": ("DC", "Delhi"),
+            "Gujarat Titans": ("GT", "Gujarat"),
+            "Kolkata Knight Riders": ("KKR", "Kolkata"),
+            "Lucknow Super Giants": ("LSG", "Lucknow"),
+            "Mumbai Indians": ("MI", "Mumbai"),
+            "Punjab Kings": ("PBKS", "Kings XI Punjab", "KXIP", "Punjab"),
+            "Rajasthan Royals": ("RR", "Rajasthan"),
+            "Royal Challengers Bengaluru": ("RCB", "Royal Challengers Bangalore", "Bengaluru", "Bangalore"),
+            "Sunrisers Hyderabad": ("SRH", "Hyderabad"),
+        }
+        found: list[str] = []
+        for team in sorted({str(d.row.get("team", "")) for d in self.documents if d.row.get("team")}, key=len, reverse=True):
+            names = (team, *aliases.get(team, ()))
+            if any(re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", query, re.I) for name in names):
+                if team not in found:
+                    found.append(team)
+        return found
+
+    def _roster_team(self, query: str) -> str | None:
+        """Compatibility helper for callers that need a complete player list."""
+        return self._team_name(query) if self._player_group(query) == "all" else None
+
+    def _player_name(self, query: str) -> str | None:
+        """Find an exact player label in the database for focused stat queries."""
+        candidates = {
+            str(document.row.get(column, "")).strip()
+            for document in self.documents
+            if document.source in {"batters", "bowlers", "fielding", "fielding_stats", "match_batting", "match_bowling", "api_roster"}
+            for column in ("player", "bowler", "batter")
+            if document.row.get(column)
+        }
+        return next((name for name in sorted(candidates, key=len, reverse=True) if re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", query, re.I)), None)
+
+    @staticmethod
+    def _playoff_stage(query: str) -> str | None:
+        stages = ("Semifinal 1", "Eliminator", "Semifinal 2", "Final")
+        return next((stage for stage in stages if re.search(rf"\b{re.escape(stage)}\b", query, re.I)), None)
+
     def _cached_vectors(self, client: object, model: str) -> np.ndarray:
-        cache_dir = Path(".rag_cache")
-        cache_dir.mkdir(exist_ok=True)
-        safe_model = re.sub(r"[^a-zA-Z0-9_.-]", "_", model)
-        cache_path = cache_dir / f"{safe_model}.npz"
         fingerprint = self.fingerprint
-        if cache_path.exists():
-            try:
-                cached = np.load(cache_path, allow_pickle=False)
-                if str(cached["fingerprint"]) == fingerprint and len(cached["vectors"]) == len(self.documents):
-                    return cached["vectors"].astype(np.float32)
-            except (OSError, ValueError, KeyError):
-                pass
+        cached = load_cached_vectors(model, fingerprint)
+        if cached is not None and len(cached) == len(self.documents):
+            return cached
 
         vectors: list[list[float]] = []
         for start in range(0, len(self.documents), 64):
@@ -121,7 +195,7 @@ class RagRetriever:
                 raise RuntimeError("Gemini returned an incomplete embedding batch.")
             vectors.extend(embedding.values or [] for embedding in embeddings)
         matrix = np.asarray(vectors, dtype=np.float32)
-        np.savez_compressed(cache_path, fingerprint=fingerprint, vectors=matrix)
+        save_cached_vectors(model, fingerprint, matrix)
         return matrix
 
     def retrieve(self, query: str, *, per_source: int = 8, delivery_limit: int = 60,
@@ -134,6 +208,73 @@ class RagRetriever:
             return []
         scoped_indexes = [index for index, document in enumerate(self.documents) if self._scope(query, document)]
         candidate_indexes = set(scoped_indexes or range(len(self.documents)))
+        team_name = self._team_name(query)
+        team_names = self._team_names(query)
+        player_group = self._player_group(query)
+        roster_team = team_name if player_group == "all" else None
+        player_name = self._player_name(query)
+        playoff_stage = self._playoff_stage(query)
+        if len(team_names) >= 2 and re.search(r"\b(vs?\.?|versus|against|between|match(?:es)?|played)\b", query, re.I):
+            match_ids = {
+                str(d.row.get("match_id", "")) for d in self.documents
+                if d.source == "matches"
+                and {str(d.row.get("team", "")).casefold(), str(d.row.get("opponent", "")).casefold()}
+                    == {name.casefold() for name in team_names[:2]}
+            }
+            related_sources = {"matches", "innings", "match_batting", "match_bowling", "api_match_info"}
+            candidate_indexes = {
+                i for i, d in enumerate(self.documents)
+                if d.source in related_sources and str(d.row.get("match_id", "")) in match_ids
+            }
+        elif player_name:
+            candidate_indexes = {
+                index for index, document in enumerate(self.documents)
+                if document.source in {"batters", "bowlers", "fielding", "fielding_stats", "match_batting", "match_bowling", "api_roster"}
+                and any(str(document.row.get(column, "")).casefold() == player_name.casefold() for column in ("player", "bowler", "batter"))
+            }
+        elif team_name and player_group in {"all", "batters", "bowlers"}:
+            source_by_group = {
+                "all": {"batters", "bowlers", "api_roster"},
+                "batters": {"batters"},
+                "bowlers": {"bowlers"},
+            }
+            candidate_indexes = {
+                index for index, document in enumerate(self.documents)
+                if document.source in source_by_group[player_group]
+                and str(document.row.get("team", "")).casefold() == team_name.casefold()
+            }
+        elif team_name:
+            recent_matches = [
+                document for document in self.documents
+                if document.source == "matches"
+                and team_name.casefold() in {
+                    str(document.row.get("team", "")).casefold(),
+                    str(document.row.get("opponent", "")).casefold(),
+                }
+            ]
+            recent_matches.sort(key=lambda document: str(document.row.get("date", "")), reverse=True)
+            recent_match_ids = {str(document.row.get("match_id", "")) for document in recent_matches[:5]}
+            candidate_indexes = {
+                index for index, document in enumerate(self.documents)
+                if (document.source == "team_stats" and str(document.row.get("team", "")).casefold() == team_name.casefold())
+                or (document.source in {"batters", "bowlers", "api_roster"} and str(document.row.get("team", "")).casefold() == team_name.casefold())
+                or (document.source == "matches" and str(document.row.get("match_id", "")) in recent_match_ids)
+                or (document.source == "innings" and str(document.row.get("match_id", "")) in recent_match_ids)
+            }
+        elif playoff_stage:
+            match_ids = {
+                str(document.row.get("match_id", ""))
+                for document in self.documents
+                if document.source == "matches"
+                and str(document.row.get("stage", "")).casefold() == playoff_stage.casefold()
+            }
+            related_sources = {"matches", "innings", "match_batting", "match_bowling", "api_match_info"}
+            candidate_indexes = {
+                index for index, document in enumerate(self.documents)
+                if document.source in related_sources
+                and (document.source == "matches" and str(document.row.get("stage", "")).casefold() == playoff_stage.casefold()
+                     or str(document.row.get("match_id", "")) in match_ids)
+            }
 
         if embedding_client is not None:
             response = embedding_client.models.embed_content(model=embedding_model, contents=query)
@@ -150,6 +291,9 @@ class RagRetriever:
             scored: list[tuple[float, _Document]] = []
             for index in candidate_indexes:
                 document = self.documents[index]
+                if team_name or player_name or playoff_stage:
+                    scored.append((1.0, document))
+                    continue
                 counts = Counter(document.tokens)
                 score = 0.0
                 for token, query_count in query_tokens.items():
@@ -163,7 +307,8 @@ class RagRetriever:
         source_counts: defaultdict[str, int] = defaultdict(int)
         results: list[_Document] = []
         for _, document in scored:
-            limit = delivery_limit if document.source == "deliveries" else per_source
+            limit = (len(candidate_indexes) if (team_name or player_name or playoff_stage)
+                     else delivery_limit if document.source == "deliveries" else per_source)
             if source_counts[document.source] >= limit:
                 continue
             source_counts[document.source] += 1

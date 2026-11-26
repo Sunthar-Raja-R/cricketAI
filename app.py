@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import base64
+import json
 import os
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
 from cricket_assistant.ai_engine import answer_question
@@ -12,8 +15,11 @@ from cricket_assistant.data_store import (
     DATA_DIR,
     append_chat,
     clear_chat_history,
+    create_chat_conversation,
     load_bowlers,
+    load_api_tables,
     load_chat_history,
+    load_chat_conversations,
     load_dataset_metadata,
     load_deliveries,
     load_fielding_stats,
@@ -21,7 +27,8 @@ from cricket_assistant.data_store import (
     load_match_batting,
     load_match_bowling,
     load_matches,
-    load_players,
+    load_batters,
+    load_player_portraits,
     summarize_overs,
     load_team_stats,
 )
@@ -29,6 +36,12 @@ from cricket_assistant.data_store import (
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
+PLAYER_DISPLAY_NAMES = {
+    "V Suryavanshi": "Vaibhav Suryavanshi", "B Sai Sudharsan": "Sai Sudharsan",
+    "V Kohli": "Virat Kohli", "H Klaasen": "Heinrich Klaasen", "MR Marsh": "Mitchell Marsh",
+    "JC Buttler": "Jos Buttler", "K Rabada": "Kagiso Rabada", "B Kumar": "Bhuvneshwar Kumar",
+    "JC Archer": "Jofra Archer", "A Kamboj": "Anshul Kamboj",
+}
 
 st.set_page_config(
     page_title="Boundary | Cricket intelligence",
@@ -75,13 +88,20 @@ st.markdown(
     .section-title { font:600 20px 'Space Grotesk',sans-serif; margin:20px 0 9px; }
     .panel { background:var(--surface); border:1px solid var(--line); border-radius:9px; padding:16px 18px; }
     .callout { border-left:3px solid var(--yellow); background:var(--yellow-soft); padding:12px 14px; color:#594a20; border-radius:0 7px 7px 0; font-size:13px; }
-    .st-key-player_face_gallery [data-testid="stImage"] { display:flex; justify-content:center; }
-    .st-key-player_face_gallery [data-testid="stImage"] img { width:96px; max-width:100%; aspect-ratio:4/5; object-fit:cover; border-radius:8px; background:#fff; margin:0 auto; }
-    .st-key-player_face_gallery [data-testid="stCaptionContainer"] { min-height:2.4rem; }
     div[data-testid="stDataFrame"] { border:1px solid var(--line); border-radius:8px; overflow:hidden; }
     .stButton button[kind="primary"] { background:var(--blue); border:0; }
     .stButton button { border-radius:7px; }
     .stChatMessage { background:var(--surface); border:1px solid var(--line); border-radius:9px; }
+    [data-testid="stChatMessage"] { padding:1rem 1.1rem; box-shadow:0 4px 16px rgba(21,49,78,.035); }
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] { line-height:1.7; }
+    [data-testid="stChatInput"] { border-radius:12px; }
+    [data-testid="stChatInput"] textarea { min-height:3.2rem; }
+    .analyst-intro { background:linear-gradient(120deg,#eaf4fb,#f7faff); border:1px solid #d7e8f5; border-radius:12px; padding:17px 20px; margin:0 0 14px; }
+    .analyst-intro strong { font:600 16px 'Space Grotesk',sans-serif; color:var(--ink); }
+    .analyst-intro p { margin:4px 0 0; color:var(--muted); font-size:13px; }
+    .suggestion-label { color:var(--muted); font-size:11px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; margin:14px 0 6px; }
+    [data-testid="stButton"] button[kind="secondary"] { border-color:#d6e3ee; color:#234867; background:#fff; }
+    [data-testid="stButton"] button[kind="secondary"]:hover { border-color:#1769aa; color:#1769aa; background:#f5faff; }
     .stCaption { color:var(--muted); }
     .block-container { padding-top:1.75rem; padding-bottom:2.5rem; }
     [data-testid="stTextInput"] input, [data-testid="stChatInput"] textarea { color:var(--ink); }
@@ -111,7 +131,7 @@ def heading(kicker: str, title: str, subtitle: str) -> None:
 
 matches = load_matches()
 team_options = ["All teams", *sorted(set(matches["team"].dropna()) | set(matches["opponent"].dropna()))]
-players = load_players()
+batters = load_batters()
 bowlers = load_bowlers()
 innings = load_innings()
 deliveries = load_deliveries()
@@ -120,7 +140,8 @@ team_stats = load_team_stats()
 match_batting = load_match_batting()
 match_bowling = load_match_bowling()
 dataset_metadata = load_dataset_metadata()
-chat_history = load_chat_history()
+api_tables = load_api_tables()
+player_portraits = load_player_portraits()
 
 scorecards: dict[str, str] = {}
 for match_id, match_innings in innings.groupby("match_id", sort=False):
@@ -139,7 +160,7 @@ with st.sidebar:
         st.markdown("**GENERAL**")
         section = st.radio(
             "General pages",
-            ["Match centre", "Match index", "Batting index", "Bowling index", "Team table", "Fielding index"],
+            ["Match centre", "Match index", "Batters", "Bowling index", "Team table", "Fielding index"],
             label_visibility="collapsed",
             key="general_page",
         )
@@ -148,8 +169,20 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("**DATA STATUS**")
     season = dataset_metadata.iloc[0]["season"] if not dataset_metadata.empty else "unavailable"
-    st.caption(f"IPL {season} · {len(matches)} matches · {len(players)} batters · {len(bowlers)} bowlers")
-    st.caption(f"{len(deliveries):,} ball-by-ball records · CSV storage")
+    st.caption(f"IPL {season} · {len(matches)} matches · {len(batters)} batters · {len(bowlers)} bowlers")
+    st.caption(f"{len(deliveries):,} ball-by-ball records · SQLite storage")
+    api_sync = api_tables.get("source_metadata", pd.DataFrame())
+    if not api_sync.empty:
+        synced = api_sync.iloc[0]
+        st.caption("Dashboard and Gemini evidence use API-synced SQLite records.")
+        st.caption(
+            f"Cricket API · {int(synced.get('matches', 0))} matches · "
+            f"{int(synced.get('deliveries', 0)):,} deliveries · "
+            f"{int(synced.get('match_player_rows', 0)):,} player appearances"
+        )
+        st.caption(f"Synced {synced.get('synced_at', 'at an unknown time')}")
+    else:
+        st.caption("Cricket API data not synced yet · run scripts/sync_ipl_2026_api.py")
     st.markdown("---")
     if os.getenv("GEMINI_API_KEY"):
         st.success("Gemini connected", icon="✨")
@@ -165,34 +198,84 @@ if section == "Match centre":
         '<p>Review the season totals, compare innings output, and keep the latest results in view.</p></div>',
         unsafe_allow_html=True,
     )
-    featured_players = [
-        ("Virat Kohli", "V Kohli", "virat-kohli.jpg"),
-        ("Shubman Gill", "Shubman Gill", "shubman-gill.jpg"),
-        ("MS Dhoni", "MS Dhoni", "ms-dhoni.jpg"),
-        ("Rohit Sharma", "RG Sharma", "rohit-sharma.jpg"),
-        ("Shreyas Iyer", "SS Iyer", "shreyas-iyer.jpg"),
-    ]
-    st.markdown('<div class="section-title">Player spotlights</div>', unsafe_allow_html=True)
-    with st.container(key="player_face_gallery"):
-        portrait_columns = st.columns(len(featured_players), gap="small")
-        for column, (display_name, record_name, image_name) in zip(portrait_columns, featured_players):
-            with column:
-                st.image(ROOT / "assets" / "player_portraits" / image_name, width=96)
-                st.markdown(f"**{display_name}**")
-                player_record = players[players["player"].eq(record_name)]
-                if player_record.empty:
-                    st.caption("No 2026 match record")
-                else:
-                    record = player_record.iloc[0]
-                    st.caption(f"{record['team']} · {int(record['runs']):,} runs")
-    with st.expander("Photo credits"):
-        st.markdown(
-            "- Virat Kohli, photographed July 2024 by the Prime Minister's Office, Government of India, [GODL-India](https://data.gov.in/sites/default/files/Gazette_Notification_OGDL.pdf) ([source](https://commons.wikimedia.org/wiki/File:Virat_Kohli_in_PMO_New_Delhi.jpg))\n"
-            "- Shubman Gill 2023 (cropped) by Bollywood Hungama, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) ([source](https://commons.wikimedia.org/wiki/File:Shubman_Gill_2023_(cropped).jpg))\n"
-            "- MS Dhoni, photographed October 2023 by RIGI, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) ([source](https://commons.wikimedia.org/wiki/File:MS_Dhoni_(Prabhav_%2723_-_RiGI_2023).jpg))\n"
-            "- Rohit Sharma, photographed June 2026 by the President's Secretariat, Government of India, [GODL-India](https://data.gov.in/sites/default/files/Gazette_Notification_OGDL.pdf) ([source](https://commons.wikimedia.org/wiki/File:The_President_of_Bharat,_Smt._Droupadi_Murmu_presenting_the_Padma_Shri_Award_to_Shri_Rohit_Gurunath_Sharma_at_the_Civil_Investiture_Ceremony-II_at_Rashtrapati_Bhavan.jpg))\n"
-            "- Shreyas Iyer, photographed April 2025 by Bollywood Hungama, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) ([source](https://commons.wikimedia.org/wiki/File:Shreyas_Iyer_snapped_at_the_airport.jpg))"
-        )
+    st.markdown('<div class="section-title">Player spotlight</div>', unsafe_allow_html=True)
+    st.caption("Season leaders · top 10 batters and five leading wicket-takers · changes player every five seconds")
+    spotlight_players: list[dict] = []
+    for row in batters.sort_values(["runs", "strike_rate"], ascending=[False, False]).head(10).itertuples(index=False):
+        spotlight_players.append({"player": str(row.player), "team": str(row.team), "kind": "batting", "primary": int(row.runs), "primary_label": "Runs", "secondary": f"{float(row.strike_rate):.1f}", "secondary_label": "Strike rate"})
+    included_spotlight_names = {player["player"] for player in spotlight_players}
+    for row in bowlers.sort_values(["wickets", "economy"], ascending=[False, True]).itertuples(index=False):
+        if str(row.bowler) in included_spotlight_names:
+            continue
+        spotlight_players.append({"player": str(row.bowler), "team": str(row.team), "kind": "bowling", "primary": int(row.wickets), "primary_label": "Wickets", "secondary": f"{float(row.economy):.2f}", "secondary_label": "Economy"})
+        included_spotlight_names.add(str(row.bowler))
+        if len(spotlight_players) >= 15:
+            break
+
+    portrait_lookup = {str(row.player): row.image for row in player_portraits.itertuples(index=False)}
+    if len(portrait_lookup) < len(spotlight_players):
+        st.info("Some player images are not in this database yet. Populate the gallery with `python scripts/sync_player_portraits.py`.")
+    slideshow_players = []
+    for rank, player in enumerate(spotlight_players, start=1):
+        image_data = portrait_lookup.get(player["player"])
+        slideshow_players.append({
+            "name": PLAYER_DISPLAY_NAMES.get(player["player"], player["player"]),
+            "team": player["team"], "kind": "BATTER" if player["kind"] == "batting" else "BOWLER",
+            "primary_label": player["primary_label"], "primary": f"{player['primary']:,}",
+            "secondary_label": player["secondary_label"], "secondary": player["secondary"],
+            "image": base64.b64encode(bytes(image_data)).decode("ascii") if image_data else "",
+            "rank": f"{rank:02d} / {len(spotlight_players):02d}",
+        })
+    player_payload = json.dumps(slideshow_players, ensure_ascii=True).replace("</", "<\\/")
+    carousel_html = r"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}body{margin:0;padding:3px;font-family:Arial,sans-serif;color:#172b40}
+.frame{height:274px;width:100%;display:flex;overflow:hidden;border:1px solid #dce6f0;border-radius:14px;background:#fff;box-shadow:0 7px 25px #18395712;animation:appear .35s ease}
+.photo{width:32%;min-width:205px;padding:12px;background:linear-gradient(145deg,#e9f2f8,#dceaf3);display:flex;align-items:center;justify-content:center}
+.photo img{width:100%;height:100%;object-fit:cover;object-position:center 30%;border-radius:9px;background:#e5edf3}
+.photo .empty{font-size:44px;font-weight:700;color:#fff;background:#285b7b;width:100%;height:100%;border-radius:9px;display:flex;align-items:center;justify-content:center}
+.details{flex:1;min-width:0;padding:22px 27px 15px;display:flex;flex-direction:column;justify-content:center}
+.eyebrow{font-size:10px;letter-spacing:1.5px;font-weight:700;color:#1970a9;text-transform:uppercase}
+h2{font-size:clamp(20px,3vw,30px);line-height:1.12;margin:7px 0 3px;color:#152b40}
+.team{font-size:13px;color:#63748a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stats{display:flex;gap:11px;margin-top:17px}.stat{flex:1;border:1px solid #e2ebf2;background:#f6f9fc;border-radius:9px;padding:9px 12px;min-width:0}
+.label{font-size:10px;letter-spacing:.6px;text-transform:uppercase;color:#687b8e;font-weight:700}.value{font-size:22px;font-weight:700;margin-top:3px;color:#173957}
+.bottom{display:flex;align-items:center;justify-content:space-between;margin-top:auto;padding-top:12px}.rank{font-size:11px;color:#7c8a98;font-weight:600}
+.controls{display:flex;align-items:center;gap:8px}.arrow{height:32px;width:32px;border-radius:50%;border:1px solid #d5e2ec;background:#fff;color:#1a5e8b;font-size:19px;line-height:1;cursor:pointer}.arrow:hover{background:#eaf4fb;border-color:#80b5d8}
+.dots{display:flex;gap:5px;max-width:210px;overflow:hidden}.dot{border:0;width:7px;height:7px;padding:0;border-radius:8px;background:#cbd8e2;cursor:pointer}.dot.active{width:19px;background:#1769aa}
+.progress{height:3px;background:#edf2f6;width:100%;margin-top:7px;border-radius:4px;overflow:hidden}.bar{height:100%;background:#f0bf3e;width:0}
+@keyframes appear{from{opacity:.55;transform:translateY(2px)}to{opacity:1;transform:translateY(0)}}
+@media(max-width:600px){.frame{height:235px}.photo{width:34%;min-width:125px;padding:8px}.details{padding:15px 12px 11px}.stats{gap:6px;margin-top:12px}.stat{padding:8px}.value{font-size:18px}.dots{max-width:90px}}
+</style></head><body>
+<div class="frame" role="region" aria-label="IPL 2026 player slideshow">
+  <div class="photo" id="photo"></div>
+  <div class="details">
+    <div class="eyebrow" id="role"></div><h2 id="name"></h2><div class="team" id="team"></div>
+    <div class="stats"><div class="stat"><div class="label" id="label1"></div><div class="value" id="value1"></div></div><div class="stat"><div class="label" id="label2"></div><div class="value" id="value2"></div></div></div>
+    <div class="bottom"><div class="rank" id="rank"></div><div class="controls"><button class="arrow" id="prev" aria-label="Previous player">‹</button><div class="dots" id="dots"></div><button class="arrow" id="next" aria-label="Next player">›</button></div></div>
+    <div class="progress"><div class="bar" id="bar"></div></div>
+  </div>
+</div>
+<script>
+const players=__PLAYERS__;let index=0,timer;
+const text=(id,value)=>document.getElementById(id).textContent=value;
+function show(n){index=(n+players.length)%players.length;const p=players[index];
+ const photo=document.getElementById('photo');photo.replaceChildren();
+ if(p.image){const img=document.createElement('img');img.src='data:image/jpeg;base64,'+p.image;img.alt=p.name+' portrait';photo.appendChild(img)}else{const fallback=document.createElement('div');fallback.className='empty';fallback.textContent=p.name.split(' ').map(x=>x[0]).slice(0,2).join('');photo.appendChild(fallback)}
+ text('role',p.kind+' · IPL 2026');text('name',p.name);text('team',p.team);text('label1',p.primary_label);text('value1',p.primary);text('label2',p.secondary_label);text('value2',p.secondary);text('rank',p.rank);
+ const dots=document.getElementById('dots');dots.replaceChildren();players.forEach((_,i)=>{const dot=document.createElement('button');dot.className='dot'+(i===index?' active':'');dot.setAttribute('aria-label','Show player '+(i+1));dot.onclick=()=>show(i);dots.appendChild(dot)});
+ const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));
+ clearTimeout(timer);timer=setTimeout(()=>show(index+1),5000);
+}
+document.getElementById('prev').onclick=()=>show(index-1);document.getElementById('next').onclick=()=>show(index+1);show(0);
+</script></body></html>""".replace("__PLAYERS__", player_payload)
+    components.html(carousel_html, height=286, scrolling=False)
+    if not player_portraits.empty:
+        with st.expander("Portrait sources and licenses"):
+            st.dataframe(
+                player_portraits[["player", "attribution", "license_name", "source_url"]],
+                width="stretch", hide_index=True,
+            )
     controls = st.columns([1, 1])
     selected_team = controls[0].selectbox("Team", team_options)
     selected_stage = controls[1].selectbox("Stage", ["All stages", "League", "Playoffs"])
@@ -209,7 +292,7 @@ if section == "Match centre":
     avg_rr = float(filtered_innings["run_rate"].mean()) if not filtered_innings.empty else 0.0
     sixes = int(filtered_innings["sixes"].sum()) if not filtered_innings.empty else 0
     league_count = int(matches["stage"].eq("League").sum())
-    playoff_count = int(matches["stage"].eq("Playoffs").sum())
+    playoff_count = int(matches["stage"].ne("League").sum())
     cards = st.columns(4)
     cards[0].markdown(f'<div class="metric"><div class="metric-label">FIXTURES</div><div class="metric-value">{len(filtered)}</div><div class="metric-detail">in this view</div></div>', unsafe_allow_html=True)
     cards[1].markdown(f'<div class="metric"><div class="metric-label">RUNS SCORED</div><div class="metric-value">{total_runs:,}</div><div class="metric-detail">both innings</div></div>', unsafe_allow_html=True)
@@ -251,8 +334,10 @@ elif section == "Match index":
     team_filter = filters[1].selectbox("Team", team_options)
     fixture_search = filters[2].text_input("Search fixtures", placeholder="Opponent, venue, player, or date")
     fixture_view = match_index.copy()
-    if stage_filter != "All stages":
-        fixture_view = fixture_view[fixture_view["stage"] == stage_filter]
+    if stage_filter == "League":
+        fixture_view = fixture_view[fixture_view["stage"] == "League"]
+    elif stage_filter == "Playoffs":
+        fixture_view = fixture_view[fixture_view["stage"] != "League"]
     if team_filter != "All teams":
         fixture_view = fixture_view[(fixture_view["team"] == team_filter) | (fixture_view["opponent"] == team_filter)]
     if fixture_search.strip():
@@ -335,14 +420,45 @@ elif section == "Match index":
 
 elif section == "Ask the analyst":
     heading("GEMINI · IPL 2026", "The analyst", "Ask about match facts, player performance, team trends, or tactical ways to improve a side's chances.")
+    st.markdown(
+        '<div class="analyst-intro"><strong>Your IPL data, answered by Gemini</strong>'
+        '<p>Ask in everyday language. Answers are grounded in the season database and can use follow-up context from this chat.</p></div>',
+        unsafe_allow_html=True,
+    )
     if not os.getenv("GEMINI_API_KEY"):
         st.markdown('<div class="callout">Gemini is not configured. Add <code>GEMINI_API_KEY</code> to <code>.env</code> or Streamlit secrets to enable generated answers.</div>', unsafe_allow_html=True)
-    conversation_heading, clear_action = st.columns([3, 1])
+    conversations = load_chat_conversations()
+    conversation_ids = set(conversations["id"].astype(str)) if not conversations.empty else set()
+    active_chat = st.session_state.get("analyst_chat_picker")
+    if active_chat not in conversation_ids:
+        active_chat = str(conversations.iloc[0]["id"]) if not conversations.empty else create_chat_conversation()
+        st.session_state["analyst_chat_picker"] = active_chat
+
+    conversation_heading, new_action, clear_action = st.columns([2.5, 1, 1])
     with conversation_heading:
-        st.markdown('<div class="section-title">Conversation</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-title">Chats</div>', unsafe_allow_html=True)
+    with new_action:
+        if st.button("New chat", icon="➕", width="stretch"):
+            st.session_state["analyst_chat_picker"] = create_chat_conversation()
+            st.rerun()
+
+    titles = {
+        str(row.id): (str(row.title) if str(row.title) != "New chat" else "New chat")
+        for row in conversations.itertuples(index=False)
+    }
+    if active_chat not in titles:
+        titles[active_chat] = "New chat"
+    selected_chat = st.selectbox(
+        "Choose a conversation",
+        options=list(titles),
+        format_func=lambda conversation_id: titles[conversation_id],
+        key="analyst_chat_picker",
+        label_visibility="collapsed",
+    )
+    chat_history = load_chat_history(selected_chat)
     with clear_action:
-        if st.button("Clear history", icon="🗑️", disabled=chat_history.empty, width="stretch"):
-            clear_chat_history()
+        if st.button("Clear chat", icon="🗑️", disabled=chat_history.empty, width="stretch"):
+            clear_chat_history(selected_chat)
             st.rerun()
     for item in chat_history.tail(12).itertuples(index=False):
         with st.chat_message("user"):
@@ -351,7 +467,23 @@ elif section == "Ask the analyst":
             st.write(item.answer)
             st.caption(item.mode)
 
-    prompt = st.chat_input("Ask about a player, team, or match trend...")
+    st.markdown('<div class="suggestion-label">Try asking</div>', unsafe_allow_html=True)
+    suggested_questions = [
+        "List all players of Chennai Super Kings",
+        "Show the top batters for Punjab Kings",
+        "What happened between Chennai and Bengaluru?",
+        "Tell me about the Eliminator",
+    ]
+    suggestion_columns = st.columns(4)
+    for index, (column, suggestion) in enumerate(zip(suggestion_columns, suggested_questions)):
+        with column:
+            if st.button(suggestion, key=f"analyst_suggestion_{index}", width="stretch"):
+                st.session_state["analyst_suggested_prompt"] = suggestion
+                st.rerun()
+
+    prompt = st.chat_input("Ask about a player, team, match, or statistic...")
+    if not prompt:
+        prompt = st.session_state.pop("analyst_suggested_prompt", None)
     if prompt:
         with st.chat_message("user"):
             st.write(prompt)
@@ -359,30 +491,33 @@ elif section == "Ask the analyst":
             with st.spinner("Asking Gemini..."):
                 try:
                     response, mode = answer_question(
-                        prompt, matches, players, bowlers, chat_history.tail(8),
+                        prompt, matches, batters, bowlers, chat_history.tail(8),
                         innings=innings, deliveries=deliveries, fielding=fielding,
                         teams=team_stats, match_batting=match_batting,
                         match_bowling=match_bowling, metadata=dataset_metadata,
+                        api_tables=api_tables,
                     )
                 except Exception as error:
                     error_status = str(getattr(error, "status", "")).upper()
                     error_code = getattr(error, "code", None)
                     if error_status == "DEADLINE_EXCEEDED" or error_code == 504 or "timeout" in type(error).__name__.casefold():
                         st.error("Gemini timed out (504). Retry in a moment; the request now uses a faster model and a 15-second per-attempt limit.")
-                    elif error_status == "UNAVAILABLE" or error_code in {429, 500, 502, 503}:
-                        st.error("Gemini is temporarily unavailable or rate-limited. Wait a moment and try again.")
+                    elif error_code == 429 or error_status in {"RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
+                        st.error("Gemini rejected the request because a rate or usage quota was reached (HTTP 429). Check the Gemini API quota, then retry.")
+                    elif error_status == "UNAVAILABLE" or error_code in {500, 502, 503}:
+                        st.error("Gemini is temporarily unavailable (service error). The database retrieval succeeded, but Gemini could not generate the answer. Retry shortly.")
                     else:
                         st.error(f"Gemini could not answer ({type(error).__name__}). Check the API key, model setting, or connection and try again.")
                 else:
                     st.write(response)
                     st.caption(mode)
-                    append_chat(prompt, response, mode)
+                    append_chat(prompt, response, mode, selected_chat)
                     st.rerun()
 
-elif section == "Batting index":
-    heading("2026 SEASON", "Batting index", "Batting performance across the 2026 IPL season.")
-    search_player = st.text_input("Search players", placeholder="Player name or team")
-    player_view = players.copy()
+elif section == "Batters":
+    heading("2026 SEASON", "Batters", "Batting performance across the 2026 IPL season.")
+    search_player = st.text_input("Search batters", placeholder="Batter name or team")
+    player_view = batters.copy()
     if search_player.strip():
         mask = player_view.astype(str).apply(lambda column: column.str.contains(search_player.strip(), case=False, na=False)).any(axis=1)
         player_view = player_view[mask]
@@ -396,7 +531,7 @@ elif section == "Batting index":
         )
     st.dataframe(player_view.sort_values("runs", ascending=False), width="stretch", hide_index=True)
     st.markdown('<div class="section-title">Your local data</div>', unsafe_allow_html=True)
-    st.caption(f"Season CSVs: {DATA_DIR / 'players.csv'} · {DATA_DIR / 'match_batting.csv'}")
+    st.caption("Season records are stored in the local SQLite database.")
 elif section == "Bowling index":
     heading("2026 SEASON", "Bowling index", "Compare wicket-taking, control, and innings-level bowling figures.")
     search_bowler = st.text_input("Search bowlers", placeholder="Bowler name or team")
@@ -411,7 +546,7 @@ elif section == "Bowling index":
         economy_col.markdown(f'<div class="metric"><div class="metric-label">ECONOMY</div><div class="metric-value">{float(leader["economy"]):.2f}</div><div class="metric-detail">leader row economy</div></div>', unsafe_allow_html=True)
         average_col.markdown(f'<div class="metric"><div class="metric-label">BOWLING AVERAGE</div><div class="metric-value">{float(leader["average"]):.2f}</div><div class="metric-detail">runs per wicket</div></div>', unsafe_allow_html=True)
     st.dataframe(bowler_view.sort_values("wickets", ascending=False), width="stretch", hide_index=True)
-    st.caption(f"Season CSVs: {DATA_DIR / 'bowlers.csv'} · {DATA_DIR / 'match_bowling.csv'}")
+    st.caption("Season records are stored in the local SQLite database.")
 elif section == "Team table":
     heading("2026 SEASON", "Team table", "Season standings and run-rate totals derived from recorded match innings.")
     st.dataframe(team_stats.sort_values(["points", "net_run_rate"], ascending=[False, False]), width="stretch", hide_index=True)

@@ -1,60 +1,56 @@
 # Boundary: Cricket Intelligence
 
-A Streamlit cricket dashboard focused on the completed 2026 Indian Premier League season. It stores Cricsheet-derived match, innings, delivery, batting, bowling, fielding, and team data in CSV files and uses Gemini for every analyst response. No SQL database or local answer fallback is used.
+Boundary is a Streamlit IPL analyst. Cricket records and chat history live in a local SQLite database (`data/boundary.sqlite3`). Gemini embeddings power vector retrieval over database evidence, and Gemini generates responses only from retrieved records.
 
 ## Run it
 
-1. Install Python 3.10 or newer.
-2. From this project folder, create and activate a virtual environment:
+1. Use Python 3.10 or newer.
+2. Create a virtual environment and install dependencies:
 
    ```powershell
    py -m venv .venv
    .venv\Scripts\Activate.ps1
-   ```
-
-3. Install dependencies:
-
-   ```powershell
    python -m pip install -r requirements.txt
    ```
 
-4. Start the app:
+3. Sync the free IPL data API into SQLite:
+
+   ```powershell
+   python scripts/sync_ipl_2026_api.py
+   ```
+
+   Add `--dry-run` to validate the download without saving it.
+4. Populate the Match Centre's player portrait cards in SQLite:
+
+   ```powershell
+   python scripts/sync_player_portraits.py
+   ```
+
+   Portrait bytes and their source/license metadata are stored in the `player_portraits` table. The script keeps Commons photos only when its metadata matches the player; it creates a labeled initials avatar if no suitable licensed portrait is available.
+5. Set `GEMINI_API_KEY` in `.env`, then start the app:
 
    ```powershell
    streamlit run app.py
    ```
 
-Streamlit prints the local URL, usually `http://localhost:8501`.
+Use `--dry-run` to download and validate without replacing saved API tables. The API sync downloads IPL delivery, match, player appearance, and player register tables from [TigZig's free cricket data API](https://www.tigzig.com/apis/database), which requires no API key and refreshes twice daily. It filters to IPL 2026 and atomically stores the source tables and derived dashboard aggregates in SQLite. TigZig republishes [Cricsheet](https://cricsheet.org) data under the ODC-BY 1.0 license; attribution is retained in database metadata. The provider makes no completeness or availability guarantee. Existing CSVs can be migrated only before the API dataset is present; once API provenance is recorded, CSV migration and the legacy importer cannot replace it.
 
-## Enable generated answers
+## Database and retrieval
 
-The analyst requires Gemini; it does not return locally generated substitute answers when Gemini is unavailable.
+The database contains matches, innings, deliveries, batter and bowler aggregates, match batting/bowling, fielding, player portrait image blobs and their attribution, source metadata, chat history, and cached vector embeddings. Set `DATABASE_PATH` to use a different SQLite file. The batting aggregate table is named `batters`; existing databases migrate it from `players` automatically.
 
-The analyst is implemented as a structured vector RAG pipeline. `cricket_assistant/rag_retriever.py` embeds CSV evidence with Gemini's `gemini-embedding-001`, retrieves by cosine similarity, applies exact match/date/innings/over filters, and supplies the retrieved evidence to Gemini for generation. Embeddings are cached under `.rag_cache/`. LangChain and an external vector database are not required.
+The dashboard and analyst read SQLite; after an API sync, all dashboard aggregates are rebuilt from the API source tables. For each analyst question, Boundary retrieves evidence from those database tables and sends it to Gemini for answer generation. Broad questions use `GEMINI_EMBEDDING_MODEL` (default `gemini-embedding-001`) for cosine-similarity retrieval, while exact team rosters, player-stat questions, and named playoff stages use exact database filters to avoid dropping records and unnecessary embedding requests. Conversation history resolves follow-up references only; it is not factual evidence. Embeddings are cached in SQLite by corpus fingerprint and model. `GEMINI_MODEL` selects the generation model; `GEMINI_TIMEOUT_MS` sets its request timeout. Transient Gemini failures receive up to four SDK attempts with backoff.
 
-Set `GEMINI_EMBEDDING_MODEL` to override the embedding model when Google enables a different embedding model for the API key.
+If Gemini or its embedding service is unavailable, the analyst reports an error rather than inventing an answer. This dataset is source-derived, not a live feed; it contains no injury, pitch, or current-availability data.
 
-1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey). The Gemini Developer API offers a free tier for selected models, subject to availability and quotas. Review the [current pricing and terms](https://ai.google.dev/gemini-api/docs/pricing); Google may use free-tier inputs and outputs to improve its products, so do not send private data.
-2. Add the key to `.env` as `GEMINI_API_KEY=...`, or configure `GEMINI_API_KEY` in Streamlit secrets.
-3. The default model is `gemini-3.8-flash`. Set `GEMINI_MODEL` to another model enabled for your API key if needed.
-4. Restart Streamlit.
-
-The key stays outside source control. Free-tier quotas, available models, and terms can change. If Gemini is unavailable, the app displays an error and does not save a fabricated answer.
-Gemini requests use `gemini-3.5-flash-lite` by default and have a 15-second per-attempt timeout with one retry for transient failures. Set `GEMINI_MODEL` to another enabled model or `GEMINI_TIMEOUT_MS` to adjust the timeout (between 1,000 and 120,000 milliseconds).
-
-## CSV storage
-
-- `data/matches.csv`, `data/innings.csv`, and `data/deliveries.csv` contain the 74 completed 2026 IPL matches, innings totals, and ball-by-ball records.
-- `data/players.csv`, `data/bowlers.csv`, `data/match_batting.csv`, and `data/match_bowling.csv` contain season and match-level performance.
-- `data/team_stats.csv` contains league-stage standings and net run rate; `data/fielding_stats.csv` contains catches, stumpings, and run-outs.
-- `data/dataset_metadata.csv` records the source URL, import timestamp, and date coverage. `data/chat_history.csv` stores Gemini conversations; pre-IPL legacy entries remain archived but are not shown or sent as context.
-
-Refresh the season tables with `python scripts/import_ipl_2026.py`. The importer downloads Cricsheet's IPL JSON archive; use `--archive path\to\ipl_json.zip` to import a local archive. It writes CSVs under `data/` and replaces those generated season tables. Source: [Cricsheet IPL downloads](https://cricsheet.org/downloads/) and [official IPL statistics](https://www.iplt20.com/stats/2026). The dataset is source-derived, not a live feed; derived totals can differ slightly from the official site's display after score corrections. Do not manually edit generated CSVs unless you intend to replace those changes on the next import.
+The analyst keeps separate conversations in SQLite. Use **New chat** to start a clean thread, the conversation picker to reopen a prior thread, or **Clear chat** to remove messages from only the selected conversation.
 
 ## Project map
 
-- `app.py`: Streamlit screens and controls.
-- `cricket_assistant/data_store.py`: CSV loading and append-only chat storage.
-- `cricket_assistant/ai_engine.py`: Gemini-only answer generation and relevant CSV context selection.
-- `scripts/import_ipl_2026.py`: reproducible Cricsheet-to-CSV importer.
-- `data/`: imported 2026 IPL CSV tables and chat history.
+- `app.py`: Streamlit dashboard and analyst UI.
+- `cricket_assistant/data_store.py`: SQLite schema, migration, table access, chat persistence, and embedding cache.
+- `cricket_assistant/rag_retriever.py`: vector document construction, filtering, ranking, and retrieval.
+- `cricket_assistant/ai_engine.py`: retrieved-evidence prompt and Gemini generation.
+- `scripts/sync_ipl_2026_api.py`: free cricket API sync to SQLite.
+- `scripts/sync_player_portraits.py`: licensed player portrait and avatar sync to SQLite.
+- `scripts/import_ipl_2026.py`: alternate Cricsheet JSON importer to SQLite.

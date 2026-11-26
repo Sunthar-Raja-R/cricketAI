@@ -5,4 +5,7 @@ __pycache__/
 .streamlit/secrets.toml
 .rag_cache/
 data/chat_history.csv
+data/*.sqlite3
+data/*.sqlite3-shm
+data/*.sqlite3-wal
 .DS_Store
