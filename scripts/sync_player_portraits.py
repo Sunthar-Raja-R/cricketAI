@@ -11,7 +11,7 @@ from pathlib import Path
 from io import BytesIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cricket_assistant.data_store import load_batters, load_bowlers, replace_player_portraits
+from cricket_assistant.data_store import DATA_DIR, ROOT_DIR, insert_missing_player_portraits, load_batters, load_bowlers
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -138,6 +138,8 @@ def main() -> None:
             break
 
     portraits = []
+    portrait_directory = DATA_DIR / "player_portraits"
+    portrait_directory.mkdir(parents=True, exist_ok=True)
     for index, (player, team) in enumerate(selected):
         display_name = DISPLAY_NAMES.get(player, player)
         if player in LOCAL_PORTRAITS:
@@ -164,11 +166,15 @@ def main() -> None:
         else:
             source["image"] = _normalize_photo(source["image"])
             source["mime_type"] = "image/jpeg"
-        portraits.append({"player": player, "team": team, **source})
-        print(f"Stored image for {display_name} ({source['license_name']})")
+        image_bytes = source["image"]
+        safe_name = re.sub(r"[^a-z0-9]+", "-", player.casefold()).strip("-") or "player"
+        image_file = portrait_directory / f"{safe_name}.jpg"
+        image_file.write_bytes(image_bytes)
+        portraits.append({"player": player, "team": team, "image_path": image_file.relative_to(ROOT_DIR).as_posix()})
+        print(f"Saved image file for {display_name}")
 
-    replace_player_portraits(portraits)
-    print(f"Saved {len(portraits)} player images to the SQLite database.")
+    insert_missing_player_portraits(portraits)
+    print(f"Added paths for {len(portraits)} player images to the SQLite database.")
 
 
 if __name__ == "__main__":

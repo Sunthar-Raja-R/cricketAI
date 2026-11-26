@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -59,7 +60,27 @@ def initialize_database() -> None:
                 (legacy_bounds[0], legacy_bounds[1]),
             )
         conn.execute("CREATE TABLE IF NOT EXISTS rag_embeddings (model TEXT NOT NULL, fingerprint TEXT NOT NULL, vectors BLOB NOT NULL, dimensions INTEGER NOT NULL, PRIMARY KEY(model, fingerprint))")
-        conn.execute("CREATE TABLE IF NOT EXISTS player_portraits (player TEXT PRIMARY KEY, team TEXT NOT NULL, image BLOB NOT NULL, mime_type TEXT NOT NULL, source_url TEXT NOT NULL, attribution TEXT NOT NULL, license_name TEXT NOT NULL, license_url TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS player_portraits (player TEXT PRIMARY KEY, team TEXT NOT NULL, image_path TEXT NOT NULL)")
+        portrait_columns = {row[1] for row in conn.execute('PRAGMA table_info("player_portraits")')}
+        if "image_path" not in portrait_columns:
+            legacy_portraits = conn.execute("SELECT player, team, image FROM player_portraits").fetchall()
+            portrait_directory = DATA_DIR / "player_portraits"
+            portrait_directory.mkdir(parents=True, exist_ok=True)
+            conn.execute("CREATE TABLE player_portraits_paths (player TEXT PRIMARY KEY, team TEXT NOT NULL, image_path TEXT NOT NULL)")
+            for player, team, image in legacy_portraits:
+                if image is None:
+                    continue
+                safe_name = re.sub(r"[^a-z0-9]+", "-", str(player).casefold()).strip("-") or "player"
+                filename = f"{safe_name}-{uuid4().hex[:8]}.jpg"
+                image_file = portrait_directory / filename
+                image_file.write_bytes(bytes(image))
+                relative_path = image_file.relative_to(ROOT_DIR).as_posix()
+                conn.execute(
+                    "INSERT INTO player_portraits_paths (player,team,image_path) VALUES (?,?,?)",
+                    (player, team, relative_path),
+                )
+            conn.execute("DROP TABLE player_portraits")
+            conn.execute("ALTER TABLE player_portraits_paths RENAME TO player_portraits")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_deliveries_match ON deliveries(match_id, innings, over)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_innings_match ON innings(match_id, innings)")
         api_metadata_exists = conn.execute(
@@ -142,26 +163,38 @@ def load_match_bowling(): return _numeric(_load("match_bowling"), ["innings", "o
 def load_dataset_metadata(): return _load("dataset_metadata")
 
 def load_player_portraits() -> pd.DataFrame:
-    """Load portrait bytes and their attribution metadata from SQLite."""
+    """Load player portrait paths from SQLite."""
     initialize_database()
     with _connect() as conn:
         return pd.read_sql_query(
-            "SELECT player, team, image, mime_type, source_url, attribution, license_name, license_url "
+            "SELECT player, team, image_path "
             "FROM player_portraits ORDER BY player",
             conn,
         )
 
-def replace_player_portraits(rows: list[dict]) -> None:
-    """Replace the locally cached gallery portraits with sourced image data."""
+def insert_missing_player_portraits(rows: list[dict]) -> None:
+    """Add portrait paths without overwriting manually selected images."""
     initialize_database()
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with _connect() as conn:
-        conn.execute("DELETE FROM player_portraits")
         conn.executemany(
-            "INSERT INTO player_portraits (player,team,image,mime_type,source_url,attribution,license_name,license_url,updated_at) "
-            "VALUES (:player,:team,:image,:mime_type,:source_url,:attribution,:license_name,:license_url,:updated_at)",
-            [dict(row, updated_at=now) for row in rows],
+            "INSERT OR IGNORE INTO player_portraits (player,team,image_path) VALUES (:player,:team,:image_path)",
+            rows,
         )
+
+def set_player_portrait_path(player: str, image_path: str | Path) -> None:
+    """Set a player's image path, preserving absolute paths and normalizing relative paths."""
+    initialize_database()
+    path = Path(image_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"Player image file does not exist: {path}")
+    stored_path = str(path.resolve())
+    with _connect() as conn:
+        cursor = conn.execute(
+            "UPDATE player_portraits SET image_path=? WHERE player=?",
+            (stored_path, player),
+        )
+        if cursor.rowcount == 0:
+            raise ValueError(f"Player is not in the portrait table: {player}")
 
 def summarize_overs(deliveries: pd.DataFrame) -> pd.DataFrame:
     if deliveries.empty: return pd.DataFrame()

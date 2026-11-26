@@ -26,7 +26,9 @@ Boundary is a Streamlit IPL analyst. Cricket records and chat history live in a 
    python scripts/sync_player_portraits.py
    ```
 
-   Portrait bytes and their source/license metadata are stored in the `player_portraits` table. The script keeps Commons photos only when its metadata matches the player; it creates a labeled initials avatar if no suitable licensed portrait is available.
+   The `player_portraits` table stores each player's name, team, and image path. The downloaded images are saved under `data/player_portraits/`, which is local and ignored by Git.
+
+   To use your own image, run `python scripts/set_player_portrait.py "V Kohli" "C:/images/kohli.png"`. Use the exact player name shown in the table and a local JPEG, PNG, WebP, or GIF file. Absolute paths and paths relative to the project root are supported. The image itself stays wherever you saved it; SQLite stores its path.
 5. Set `GEMINI_API_KEY` in `.env`, then start the app:
 
    ```powershell
@@ -37,7 +39,7 @@ Use `--dry-run` to download and validate without replacing saved API tables. The
 
 ## Database and retrieval
 
-The database contains matches, innings, deliveries, batter and bowler aggregates, match batting/bowling, fielding, player portrait image blobs and their attribution, source metadata, chat history, and cached vector embeddings. Set `DATABASE_PATH` to use a different SQLite file. The batting aggregate table is named `batters`; existing databases migrate it from `players` automatically.
+The database contains matches, innings, deliveries, batter and bowler aggregates, match batting/bowling, fielding, player portrait paths, source metadata, chat history, and cached vector embeddings. Set `DATABASE_PATH` to use a different SQLite file. The batting aggregate table is named `batters`; existing databases migrate it from `players` automatically. Existing portrait image blobs are migrated to files under `data/player_portraits/` when the app opens the database.
 
 The dashboard and analyst read SQLite; after an API sync, all dashboard aggregates are rebuilt from the API source tables. For each analyst question, Boundary retrieves evidence from those database tables and sends it to Gemini for answer generation. Broad questions use `GEMINI_EMBEDDING_MODEL` (default `gemini-embedding-001`) for cosine-similarity retrieval, while exact team rosters, player-stat questions, and named playoff stages use exact database filters to avoid dropping records and unnecessary embedding requests. Conversation history resolves follow-up references only; it is not factual evidence. Embeddings are cached in SQLite by corpus fingerprint and model. `GEMINI_MODEL` selects the generation model; `GEMINI_TIMEOUT_MS` sets its request timeout. Transient Gemini failures receive up to four SDK attempts with backoff.
 
@@ -52,5 +54,6 @@ The analyst keeps separate conversations in SQLite. Use **New chat** to start a 
 - `cricket_assistant/rag_retriever.py`: vector document construction, filtering, ranking, and retrieval.
 - `cricket_assistant/ai_engine.py`: retrieved-evidence prompt and Gemini generation.
 - `scripts/sync_ipl_2026_api.py`: free cricket API sync to SQLite.
-- `scripts/sync_player_portraits.py`: licensed player portrait and avatar sync to SQLite.
+- `scripts/sync_player_portraits.py`: downloads player portraits and writes image files, then stores their paths in SQLite.
+- `scripts/set_player_portrait.py`: points a player's database record to a custom local image.
 - `scripts/import_ipl_2026.py`: alternate Cricsheet JSON importer to SQLite.

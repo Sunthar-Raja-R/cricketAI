@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 import os
 from pathlib import Path
 
@@ -129,6 +130,18 @@ def heading(kicker: str, title: str, subtitle: str) -> None:
     )
 
 
+def read_player_image(image_path: str) -> tuple[bytes, str] | None:
+    path = Path(str(image_path)).expanduser()
+    if not path.is_absolute():
+        path = ROOT / path
+    if not path.is_file():
+        return None
+    mime_type = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+    if mime_type not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
+        return None
+    return path.read_bytes(), mime_type
+
+
 matches = load_matches()
 team_options = ["All teams", *sorted(set(matches["team"].dropna()) | set(matches["opponent"].dropna()))]
 batters = load_batters()
@@ -212,18 +225,23 @@ if section == "Match centre":
         if len(spotlight_players) >= 15:
             break
 
-    portrait_lookup = {str(row.player): row.image for row in player_portraits.itertuples(index=False)}
+    portrait_lookup = {
+        str(row.player): image
+        for row in player_portraits.itertuples(index=False)
+        if (image := read_player_image(str(row.image_path))) is not None
+    }
     if len(portrait_lookup) < len(spotlight_players):
         st.info("Some player images are not in this database yet. Populate the gallery with `python scripts/sync_player_portraits.py`.")
     slideshow_players = []
     for rank, player in enumerate(spotlight_players, start=1):
-        image_data = portrait_lookup.get(player["player"])
+        image_record = portrait_lookup.get(player["player"])
         slideshow_players.append({
             "name": PLAYER_DISPLAY_NAMES.get(player["player"], player["player"]),
             "team": player["team"], "kind": "BATTER" if player["kind"] == "batting" else "BOWLER",
             "primary_label": player["primary_label"], "primary": f"{player['primary']:,}",
             "secondary_label": player["secondary_label"], "secondary": player["secondary"],
-            "image": base64.b64encode(bytes(image_data)).decode("ascii") if image_data else "",
+            "image": base64.b64encode(image_record[0]).decode("ascii") if image_record else "",
+            "mime": image_record[1] if image_record else "image/jpeg",
             "rank": f"{rank:02d} / {len(spotlight_players):02d}",
         })
     player_payload = json.dumps(slideshow_players, ensure_ascii=True).replace("</", "<\\/")
@@ -261,7 +279,7 @@ const players=__PLAYERS__;let index=0,timer;
 const text=(id,value)=>document.getElementById(id).textContent=value;
 function show(n){index=(n+players.length)%players.length;const p=players[index];
  const photo=document.getElementById('photo');photo.replaceChildren();
- if(p.image){const img=document.createElement('img');img.src='data:image/jpeg;base64,'+p.image;img.alt=p.name+' portrait';photo.appendChild(img)}else{const fallback=document.createElement('div');fallback.className='empty';fallback.textContent=p.name.split(' ').map(x=>x[0]).slice(0,2).join('');photo.appendChild(fallback)}
+ if(p.image){const img=document.createElement('img');img.src='data:'+p.mime+';base64,'+p.image;img.alt=p.name+' portrait';photo.appendChild(img)}else{const fallback=document.createElement('div');fallback.className='empty';fallback.textContent=p.name.split(' ').map(x=>x[0]).slice(0,2).join('');photo.appendChild(fallback)}
  text('role',p.kind+' · IPL 2026');text('name',p.name);text('team',p.team);text('label1',p.primary_label);text('value1',p.primary);text('label2',p.secondary_label);text('value2',p.secondary);text('rank',p.rank);
  const dots=document.getElementById('dots');dots.replaceChildren();players.forEach((_,i)=>{const dot=document.createElement('button');dot.className='dot'+(i===index?' active':'');dot.setAttribute('aria-label','Show player '+(i+1));dot.onclick=()=>show(i);dots.appendChild(dot)});
  const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));
@@ -270,12 +288,6 @@ function show(n){index=(n+players.length)%players.length;const p=players[index];
 document.getElementById('prev').onclick=()=>show(index-1);document.getElementById('next').onclick=()=>show(index+1);show(0);
 </script></body></html>""".replace("__PLAYERS__", player_payload)
     components.html(carousel_html, height=286, scrolling=False)
-    if not player_portraits.empty:
-        with st.expander("Portrait sources and licenses"):
-            st.dataframe(
-                player_portraits[["player", "attribution", "license_name", "source_url"]],
-                width="stretch", hide_index=True,
-            )
     controls = st.columns([1, 1])
     selected_team = controls[0].selectbox("Team", team_options)
     selected_stage = controls[1].selectbox("Stage", ["All stages", "League", "Playoffs"])
