@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import pandas as pd
+import altair as alt
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
@@ -173,7 +174,7 @@ with st.sidebar:
         st.markdown("**GENERAL**")
         section = st.radio(
             "General pages",
-            ["Match centre", "Match index", "Batters", "Bowling index", "Team table", "Fielding index"],
+            ["Match centre", "Match index", "Batting Index", "Bowling index", "Team table", "Fielding index"],
             label_visibility="collapsed",
             key="general_page",
         )
@@ -212,7 +213,7 @@ if section == "Match centre":
         unsafe_allow_html=True,
     )
     st.markdown('<div class="section-title">Player spotlight</div>', unsafe_allow_html=True)
-    st.caption("Season leaders · top 10 batters and five leading wicket-takers · changes player every five seconds")
+    st.caption("Season leaders · Top 10 batters and Top 5 leading wicket-takers")
     spotlight_players: list[dict] = []
     for row in batters.sort_values(["runs", "strike_rate"], ascending=[False, False]).head(10).itertuples(index=False):
         spotlight_players.append({"player": str(row.player), "team": str(row.team), "kind": "batting", "primary": int(row.runs), "primary_label": "Runs", "secondary": f"{float(row.strike_rate):.1f}", "secondary_label": "Strike rate"})
@@ -313,29 +314,79 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
 
     left, right = st.columns([1.1, 1])
     with left:
-        st.markdown('<div class="section-title">Runs by match</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-title">Runs per match</div>', unsafe_allow_html=True)
         if filtered_innings.empty:
             st.info("No matches match those filters.")
         else:
-            chart_data = filtered_innings.sort_values(["date", "innings"]).assign(
-                innings_label=lambda frame: frame["date"] + " · " + frame["batting_team"]
-            ).set_index("innings_label")["runs"]
-            st.bar_chart(chart_data, color="#1769aa", height=270)
+            chart_data = (
+                filtered_innings.groupby(["match_id", "date"], as_index=False)
+                .agg(total_runs=("runs", "sum"))
+                .sort_values("date")
+            )
+            chart_data["date"] = pd.to_datetime(chart_data["date"], errors="coerce")
+            chart_data = chart_data.dropna(subset=["date"])
+            if chart_data.empty:
+                st.info("No dated match records are available for this chart.")
+            else:
+                base = alt.Chart(chart_data).encode(
+                    x=alt.X("date:T", title=None, axis=alt.Axis(format="%b %d", labelAngle=-35, tickCount=6)),
+                    y=alt.Y(
+                        "total_runs:Q", title="Combined innings runs",
+                        scale=alt.Scale(domain=[0, float(chart_data["total_runs"].max()) * 1.12], nice=False),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("date:T", title="Match date", format="%B %d, %Y"),
+                        alt.Tooltip("total_runs:Q", title="Total runs", format=","),
+                    ],
+                )
+                area = base.mark_area(color="#8bc9e9", opacity=0.2, interpolate="monotone")
+                line = base.mark_line(color="#1769aa", strokeWidth=3, interpolate="monotone")
+                points = base.mark_point(color="#1769aa", filled=True, size=55)
+                average = alt.Chart(pd.DataFrame({"average": [chart_data["total_runs"].mean()]})).mark_rule(
+                    color="#e0a927", strokeDash=[5, 4], strokeWidth=1.5
+                ).encode(y=alt.Y("average:Q"))
+                runs_chart = (area + line + points + average).properties(height=300).configure_axis(
+                    gridColor="#e8eef4", domain=False, tickColor="#dce6f0",
+                    labelColor="#718096", titleColor="#52677d",
+                ).configure_view(strokeOpacity=0).configure(background="#ffffff")
+                st.altair_chart(runs_chart, width="stretch")
     with right:
         st.markdown('<div class="section-title">Recent results</div>', unsafe_allow_html=True)
         if filtered.empty:
             st.markdown('<div class="panel">Try widening the filters to see results.</div>', unsafe_allow_html=True)
         else:
             recent = filtered.sort_values("date", ascending=False).head(5)
-            for row in recent.itertuples(index=False):
-                st.markdown(
-                    f'<div class="panel" style="padding:12px 14px;margin-bottom:8px">'
-                    f'<small style="color:#718078">{row.date} · {row.stage} · {row.venue}</small><br>'
-                    f'<b>{row.team}</b> <span style="color:#718078">v</span> <b>{row.opponent}</b><br>'
-                    f'<small style="color:#526157">{row.scorecard}</small><br>'
-                    f'<small style="color:#1769aa">{row.result}</small></div>',
-                    unsafe_allow_html=True,
-                )
+            recent_matches = [
+                {
+                    "date": str(row.date), "stage": str(row.stage), "venue": str(row.venue),
+                    "team": str(row.team), "opponent": str(row.opponent),
+                    "scorecard": str(row.scorecard), "result": str(row.result),
+                    "player": str(row.player_of_match),
+                }
+                for row in recent.itertuples(index=False)
+            ]
+            recent_payload = json.dumps(recent_matches, ensure_ascii=True).replace("</", "<\\/")
+            recent_html = r"""<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}body{margin:0;padding:2px;font-family:Arial,sans-serif;color:#172b40}
+.card{height:306px;border:1px solid #dce6f0;border-radius:14px;background:linear-gradient(145deg,#fff 0%,#f7fbff 100%);box-shadow:0 7px 25px #18395712;padding:20px 22px;display:flex;flex-direction:column;overflow:hidden}
+.top{display:flex;align-items:center;justify-content:space-between;gap:8px}.badge{font-size:10px;letter-spacing:1.3px;text-transform:uppercase;color:#1769aa;font-weight:700;background:#eaf4fb;padding:6px 9px;border-radius:20px}.date{font-size:12px;color:#738397}
+.venue{font-size:12px;color:#738397;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.teams{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:9px;margin-top:18px}.team{font-size:16px;font-weight:700;line-height:1.25;color:#172b40;overflow-wrap:anywhere}.team:last-child{text-align:right}.vs{font-size:11px;font-weight:700;color:#8b99a8}
+.scores{margin-top:15px;padding:12px 13px;border-radius:9px;background:#f0f5f9;color:#52677d;font-size:12px;line-height:1.65;min-height:54px}
+.result{font-size:14px;font-weight:700;color:#1769aa;margin-top:12px;line-height:1.35}.pom{font-size:11px;color:#738397;margin-top:6px}
+.bottom{display:flex;align-items:center;justify-content:space-between;margin-top:auto;padding-top:12px}.count{font-size:11px;color:#8291a0;font-weight:600}.controls{display:flex;align-items:center;gap:9px}.arrow{height:31px;width:31px;border:1px solid #d5e2ec;border-radius:50%;background:white;color:#1a5e8b;font-size:18px;cursor:pointer}.arrow:hover{background:#eaf4fb}.dots{display:flex;gap:5px}.dot{border:0;width:7px;height:7px;padding:0;border-radius:8px;background:#cbd8e2;cursor:pointer}.dot.active{width:19px;background:#1769aa}.progress{height:3px;background:#edf2f6;margin-top:7px;border-radius:4px;overflow:hidden}.bar{height:100%;width:0;background:#e8b83f}
+@media(max-width:600px){.card{height:286px;padding:16px}.teams{margin-top:14px}.team{font-size:14px}.scores{font-size:11px}}
+</style></head><body><div class="card" role="region" aria-label="Recent match results slideshow">
+<div class="top"><span class="badge" id="stage"></span><span class="date" id="date"></span></div><div class="venue" id="venue"></div>
+<div class="teams"><div class="team" id="team"></div><span class="vs">VS</span><div class="team" id="opponent"></div></div>
+<div class="scores" id="scores"></div><div class="result" id="result"></div><div class="pom" id="pom"></div>
+<div class="bottom"><div class="count" id="count"></div><div class="controls"><button class="arrow" id="prev" aria-label="Previous match">‹</button><div class="dots" id="dots"></div><button class="arrow" id="next" aria-label="Next match">›</button></div></div><div class="progress"><div class="bar" id="bar"></div></div>
+</div><script>
+const matches=__MATCHES__;let index=0,timer;const put=(id,value)=>document.getElementById(id).textContent=value;
+function show(n){index=(n+matches.length)%matches.length;const m=matches[index];put('stage',m.stage);put('date',m.date);put('venue',m.venue);put('team',m.team);put('opponent',m.opponent);put('scores',m.scorecard);put('result',m.result);put('pom',m.player&&m.player!=='nan'?'Player of the match · '+m.player:'');put('count',String(index+1).padStart(2,'0')+' / '+String(matches.length).padStart(2,'0'));const dots=document.getElementById('dots');dots.replaceChildren();matches.forEach((_,i)=>{const d=document.createElement('button');d.className='dot'+(i===index?' active':'');d.setAttribute('aria-label','Show match '+(i+1));d.onclick=()=>show(i);dots.appendChild(d)});const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));clearTimeout(timer);timer=setTimeout(()=>show(index+1),5000)}
+document.getElementById('prev').onclick=()=>show(index-1);document.getElementById('next').onclick=()=>show(index+1);show(0);
+</script></body></html>""".replace("__MATCHES__", recent_payload)
+            components.html(recent_html, height=316, scrolling=False)
     if not filtered_innings.empty:
         st.caption(f"Average innings run rate in this view: {avg_rr:.2f}")
 
@@ -511,24 +562,32 @@ elif section == "Ask the analyst":
                     )
                 except Exception as error:
                     error_status = str(getattr(error, "status", "")).upper()
-                    error_code = getattr(error, "code", None)
-                    if error_status == "DEADLINE_EXCEEDED" or error_code == 504 or "timeout" in type(error).__name__.casefold():
-                        st.error("Gemini timed out (504). Retry in a moment; the request now uses a faster model and a 15-second per-attempt limit.")
-                    elif error_code == 429 or error_status in {"RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
-                        st.error("Gemini rejected the request because a rate or usage quota was reached (HTTP 429). Check the Gemini API quota, then retry.")
-                    elif error_status == "UNAVAILABLE" or error_code in {500, 502, 503}:
+                    error_code = str(getattr(error, "code", "")).upper()
+                    error_detail = str(error).casefold()
+                    if error_status == "DEADLINE_EXCEEDED" or error_code == "504" or "timeout" in type(error).__name__.casefold():
+                        st.error("Gemini timed out. Try again shortly. The question was not saved as an answer.")
+                    elif error_code in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"} or error_status in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
+                        daily_quota = any(marker in error_detail for marker in ("per_day", "per day", "per-day", "free_tier", "free tier", "requests per day"))
+                        if daily_quota:
+                            st.error("Gemini's daily or free-tier quota appears exhausted. Wait for the quota reset or review billing and limits for the Google AI project used by GEMINI_API_KEY. The answer was not generated or saved.")
+                        else:
+                            st.error("Gemini rate-limited this request (HTTP 429). Wait about a minute and retry. If it keeps happening, check that API key project's requests-per-minute and token quotas in Google AI Studio. The answer was not generated or saved.")
+                    elif error_status == "UNAVAILABLE" or error_code in {"500", "502", "503"}:
                         st.error("Gemini is temporarily unavailable (service error). The database retrieval succeeded, but Gemini could not generate the answer. Retry shortly.")
                     else:
                         st.error(f"Gemini could not answer ({type(error).__name__}). Check the API key, model setting, or connection and try again.")
+                    if st.button("Retry this question with Gemini", key=f"retry_gemini_{selected_chat}"):
+                        st.session_state["analyst_suggested_prompt"] = prompt
+                        st.rerun()
                 else:
                     st.write(response)
                     st.caption(mode)
                     append_chat(prompt, response, mode, selected_chat)
                     st.rerun()
 
-elif section == "Batters":
-    heading("2026 SEASON", "Batters", "Batting performance across the 2026 IPL season.")
-    search_player = st.text_input("Search batters", placeholder="Batter name or team")
+elif section == "Batting Index":
+    heading("2026 SEASON", "Batting Index", "Batting performance across the 2026 IPL season.")
+    search_player = st.text_input("Search batting index", placeholder="Batter name or team")
     player_view = batters.copy()
     if search_player.strip():
         mask = player_view.astype(str).apply(lambda column: column.str.contains(search_player.strip(), case=False, na=False)).any(axis=1)

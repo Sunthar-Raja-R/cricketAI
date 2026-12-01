@@ -37,14 +37,15 @@ def _connect() -> sqlite3.Connection:
 def initialize_database() -> None:
     with _connect() as conn:
         existing_tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "players" in existing_tables and "batters" not in existing_tables:
-            conn.execute('ALTER TABLE "players" RENAME TO "batters"')
-        elif "players" in existing_tables and "batters" in existing_tables:
-            old_count = conn.execute('SELECT COUNT(*) FROM "players"').fetchone()[0]
+        old_batting_tables = [table for table in ("batting_index", "players") if table in existing_tables]
+        if "batters" not in existing_tables and old_batting_tables:
+            conn.execute(f'ALTER TABLE "{old_batting_tables.pop(0)}" RENAME TO "batters"')
+        for old_table in old_batting_tables:
+            old_count = conn.execute(f'SELECT COUNT(*) FROM "{old_table}"').fetchone()[0]
             new_count = conn.execute('SELECT COUNT(*) FROM "batters"').fetchone()[0]
             if old_count and not new_count:
-                conn.execute('INSERT INTO "batters" SELECT * FROM "players"')
-            conn.execute('DROP TABLE "players"')
+                conn.execute(f'INSERT INTO "batters" SELECT * FROM "{old_table}"')
+            conn.execute(f'DROP TABLE "{old_table}"')
         for table, columns in TABLES.items():
             definitions = ", ".join(f'"{col}" TEXT' for col in columns)
             conn.execute(f'CREATE TABLE IF NOT EXISTS "{table}" ({definitions})')

@@ -4,7 +4,7 @@
 
 Boundary uses SQLite as its source of truth and a retrieval-augmented generation pipeline for analyst responses. The Streamlit dashboard reads the SQL tables through `cricket_assistant/data_store.py`. The API importer fetches IPL 2026 data from TigZig's free cricket data API, stores the source tables in `data/boundary.sqlite3`, and atomically rebuilds dashboard aggregates from those API tables.
 
-The schema includes `matches`, `innings`, `deliveries`, `batters`, `bowlers`, `match_batting`, `match_bowling`, `fielding_stats`, `team_stats`, `dataset_metadata`, `chat_history`, `rag_embeddings`, and API source tables `api_deliveries`, `api_match_info`, `api_match_players`, `api_people`, and `api_source_metadata`. Delivery and innings lookup indexes cover match and over filters. SQLite is built into Python, so no separate database server is needed. `DATABASE_PATH` can point at another SQLite database. Existing databases migrate the old `players` batting table to `batters` automatically.
+The schema includes `matches`, `innings`, `deliveries`, `batters`, `bowlers`, `match_batting`, `match_bowling`, `fielding_stats`, `team_stats`, `dataset_metadata`, `chat_history`, `rag_embeddings`, and API source tables `api_deliveries`, `api_match_info`, `api_match_players`, `api_people`, and `api_source_metadata`. The dashboard labels the `batters` table as **Batting Index**. Delivery and innings lookup indexes cover match and over filters. SQLite is built into Python, so no separate database server is needed. `DATABASE_PATH` can point at another SQLite database. Existing databases migrate their `batting_index` or legacy `players` table to `batters` automatically.
 
 ## RAG flow
 
