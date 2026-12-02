@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from io import BytesIO
 import json
 import mimetypes
 import os
@@ -11,6 +12,7 @@ import altair as alt
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
+from PIL import Image
 
 from cricket_assistant.ai_engine import answer_question
 from cricket_assistant.data_store import (
@@ -36,8 +38,9 @@ from cricket_assistant.data_store import (
 )
 from cricket_assistant.team_names import (
     TEAM_ABBREVIATIONS,
-    display_team_columns,
+    style_team_columns,
     team_abbreviation,
+    team_colors,
     team_search_mask,
     team_selector_label,
     shorten_team_names,
@@ -156,6 +159,39 @@ def read_player_image(image_path: str) -> tuple[bytes, str] | None:
     return path.read_bytes(), mime_type
 
 
+@st.cache_data(show_spinner=False)
+def _optimized_team_logo(path_text: str, modified_ns: int, size: int) -> tuple[bytes, str]:
+    with Image.open(path_text) as source:
+        source.thumbnail((256, 256), Image.Resampling.LANCZOS)
+        image = source.convert("RGBA" if "A" in source.getbands() else "RGB")
+        optimized = BytesIO()
+        image.save(optimized, format="PNG", optimize=True)
+        return optimized.getvalue(), "image/png"
+
+
+def read_team_logo(team_code: str) -> tuple[bytes, str] | None:
+    for extension in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        path = ROOT / "assets" / "team_logos" / f"{team_code}{extension}"
+        if path.is_file():
+            file_state = path.stat()
+            return _optimized_team_logo(str(path), file_state.st_mtime_ns, file_state.st_size)
+    return None
+
+
+def team_badge_payload(team: str) -> dict[str, str]:
+    code = team_abbreviation(team)
+    palette = team_colors(team)
+    logo = read_team_logo(code)
+    return {
+        "code": code,
+        "background": palette["background"],
+        "text": palette["text"],
+        "accent": palette["accent"],
+        "logo": base64.b64encode(logo[0]).decode("ascii") if logo else "",
+        "logo_mime": logo[1] if logo else "image/png",
+    }
+
+
 matches = load_matches()
 team_options = ["All teams", *sorted(set(matches["team"].dropna()) | set(matches["opponent"].dropna()))]
 batters = load_batters()
@@ -253,7 +289,7 @@ if section == "Match centre":
         image_record = portrait_lookup.get(player["player"])
         slideshow_players.append({
             "name": PLAYER_DISPLAY_NAMES.get(player["player"], player["player"]),
-            "team": team_abbreviation(player["team"]), "kind": "BATTER" if player["kind"] == "batting" else "BOWLER",
+            "team_badge": team_badge_payload(player["team"]), "kind": "BATTER" if player["kind"] == "batting" else "BOWLER",
             "primary_label": player["primary_label"], "primary": f"{player['primary']:,}",
             "secondary_label": player["secondary_label"], "secondary": player["secondary"],
             "image": base64.b64encode(image_record[0]).decode("ascii") if image_record else "",
@@ -271,7 +307,7 @@ if section == "Match centre":
 .details{flex:1;min-width:0;padding:22px 27px 15px;display:flex;flex-direction:column;justify-content:center}
 .eyebrow{font-size:10px;letter-spacing:1.5px;font-weight:700;color:#1970a9;text-transform:uppercase}
 h2{font-size:clamp(20px,3vw,30px);line-height:1.12;margin:7px 0 3px;color:#152b40}
-.team{font-size:13px;color:#63748a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team{margin-top:8px}.team-badge{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;border:1px solid var(--team-accent);border-radius:999px;background:var(--team-bg);color:var(--team-text);font-size:12px;font-weight:700;letter-spacing:.3px}.team-logo{height:19px;width:19px;object-fit:contain;border-radius:50%;background:#fff;padding:1px}
 .stats{display:flex;gap:11px;margin-top:17px}.stat{flex:1;border:1px solid #e2ebf2;background:#f6f9fc;border-radius:9px;padding:9px 12px;min-width:0}
 .label{font-size:10px;letter-spacing:.6px;text-transform:uppercase;color:#687b8e;font-weight:700}.value{font-size:22px;font-weight:700;margin-top:3px;color:#173957}
 .bottom{display:flex;align-items:center;justify-content:space-between;margin-top:auto;padding-top:12px}.rank{font-size:11px;color:#7c8a98;font-weight:600}
@@ -296,7 +332,7 @@ const text=(id,value)=>document.getElementById(id).textContent=value;
 function show(n){index=(n+players.length)%players.length;const p=players[index];
  const photo=document.getElementById('photo');photo.replaceChildren();
  if(p.image){const img=document.createElement('img');img.src='data:'+p.mime+';base64,'+p.image;img.alt=p.name+' portrait';photo.appendChild(img)}else{const fallback=document.createElement('div');fallback.className='empty';fallback.textContent=p.name.split(' ').map(x=>x[0]).slice(0,2).join('');photo.appendChild(fallback)}
- text('role',p.kind+' · IPL 2026');text('name',p.name);text('team',p.team);text('label1',p.primary_label);text('value1',p.primary);text('label2',p.secondary_label);text('value2',p.secondary);text('rank',p.rank);
+ text('role',p.kind+' · IPL 2026');text('name',p.name);const team=document.getElementById('team');team.replaceChildren();const badge=document.createElement('span');badge.className='team-badge';badge.style.setProperty('--team-bg',p.team_badge.background);badge.style.setProperty('--team-text',p.team_badge.text);badge.style.setProperty('--team-accent',p.team_badge.accent);if(p.team_badge.logo){const logo=document.createElement('img');logo.className='team-logo';logo.src='data:'+p.team_badge.logo_mime+';base64,'+p.team_badge.logo;logo.alt='';badge.appendChild(logo)}badge.appendChild(document.createTextNode(p.team_badge.code));team.appendChild(badge);text('label1',p.primary_label);text('value1',p.primary);text('label2',p.secondary_label);text('value2',p.secondary);text('rank',p.rank);
  const dots=document.getElementById('dots');dots.replaceChildren();players.forEach((_,i)=>{const dot=document.createElement('button');dot.className='dot'+(i===index?' active':'');dot.setAttribute('aria-label','Show player '+(i+1));dot.onclick=()=>show(i);dots.appendChild(dot)});
  const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));
  clearTimeout(timer);timer=setTimeout(()=>show(index+1),5000);
@@ -374,7 +410,7 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
             recent_matches = [
                 {
                     "date": str(row.date), "stage": str(row.stage), "venue": str(row.venue),
-                    "team": team_abbreviation(row.team), "opponent": team_abbreviation(row.opponent),
+                    "team_badge": team_badge_payload(row.team), "opponent_badge": team_badge_payload(row.opponent),
                     "scorecard": shorten_team_names(row.scorecard),
                     "result": shorten_team_names(row.result),
                     "player": str(row.player_of_match),
@@ -388,11 +424,11 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
 @keyframes card-enter{from{opacity:.65;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}.card.enter{animation:card-enter .28s ease-out}
 .top{display:flex;align-items:center;justify-content:space-between;gap:8px}.badge{font-size:10px;letter-spacing:1.3px;text-transform:uppercase;color:#1769aa;font-weight:700;background:#eaf4fb;padding:6px 9px;border-radius:20px}.date{font-size:12px;color:#738397}
 .venue{font-size:12px;color:#738397;margin-top:8px;line-height:1.45;white-space:normal;overflow-wrap:anywhere;min-height:34px}
-.teams{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:9px;margin-top:18px}.team{font-size:16px;font-weight:700;line-height:1.25;color:#172b40;overflow-wrap:anywhere}.team:last-child{text-align:right}.vs{font-size:11px;font-weight:700;color:#8b99a8}
+.teams{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:9px;margin-top:18px}.team{min-width:0}.team:last-child{text-align:right}.team-badge{display:inline-flex;align-items:center;justify-content:flex-start;gap:7px;max-width:100%;min-height:38px;padding:5px 10px;border:2px solid var(--team-accent);border-radius:10px;background:var(--team-bg);color:var(--team-text);font-size:14px;font-weight:700;line-height:1.15;overflow-wrap:anywhere}.team:last-child .team-badge{justify-content:flex-end}.team-logo{width:24px;height:24px;flex:0 0 24px;object-fit:contain;border-radius:50%;background:#fff;padding:2px}.vs{font-size:11px;font-weight:700;color:#8b99a8}
 .scores{margin-top:15px;padding:12px 13px;border-radius:9px;background:#f0f5f9;color:#52677d;font-size:12px;line-height:1.65;min-height:54px}
 .result{font-size:14px;font-weight:700;color:#1769aa;margin-top:12px;line-height:1.35}.pom{font-size:11px;color:#738397;margin-top:6px}
 .bottom{display:flex;align-items:center;justify-content:space-between;margin-top:auto;padding-top:12px}.count{font-size:11px;color:#8291a0;font-weight:600}.controls{display:flex;align-items:center;gap:9px}.arrow{height:31px;width:31px;border:1px solid #d5e2ec;border-radius:50%;background:white;color:#1a5e8b;font-size:18px;cursor:pointer}.arrow:hover{background:#eaf4fb}.dots{display:flex;gap:5px}.dot{border:0;width:7px;height:7px;padding:0;border-radius:8px;background:#cbd8e2;cursor:pointer}.dot.active{width:19px;background:#1769aa}.progress{height:3px;background:#edf2f6;margin-top:7px;border-radius:4px;overflow:hidden}.bar{height:100%;width:0;background:#e8b83f}
-@media(max-width:600px){.card{height:326px;padding:16px}.teams{margin-top:14px}.team{font-size:14px}.scores{font-size:11px}}
+@media(max-width:600px){.card{height:326px;padding:16px}.teams{margin-top:14px;gap:5px}.team-badge{gap:4px;padding:4px 6px;font-size:12px}.team-logo{width:20px;height:20px;flex-basis:20px}.scores{font-size:11px}}
 </style></head><body><div class="card" role="region" aria-label="Recent match results slideshow">
 <div class="top"><span class="badge" id="stage"></span><span class="date" id="date"></span></div><div class="venue" id="venue"></div>
 <div class="teams"><div class="team" id="team"></div><span class="vs">VS</span><div class="team" id="opponent"></div></div>
@@ -400,7 +436,8 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
 <div class="bottom"><div class="count" id="count"></div><div class="controls"><button class="arrow" id="prev" aria-label="Previous match">‹</button><div class="dots" id="dots"></div><button class="arrow" id="next" aria-label="Next match">›</button></div></div><div class="progress"><div class="bar" id="bar"></div></div>
 </div><script>
 const matches=__MATCHES__;let index=0,timer;const put=(id,value)=>document.getElementById(id).textContent=value;
-function show(n){index=(n+matches.length)%matches.length;const m=matches[index];put('stage',m.stage);put('date',m.date);put('venue',m.venue);put('team',m.team);put('opponent',m.opponent);put('scores',m.scorecard);put('result',m.result);put('pom',m.player&&m.player!=='nan'?'Player of the match · '+m.player:'');put('count',String(index+1).padStart(2,'0')+' / '+String(matches.length).padStart(2,'0'));const card=document.querySelector('.card');card.classList.remove('enter');void card.offsetWidth;card.classList.add('enter');const dots=document.getElementById('dots');dots.replaceChildren();matches.forEach((_,i)=>{const d=document.createElement('button');d.className='dot'+(i===index?' active':'');d.setAttribute('aria-label','Show match '+(i+1));d.onclick=()=>show(i);dots.appendChild(d)});const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));clearTimeout(timer);timer=setTimeout(()=>show(index+1),5000)}
+function renderTeam(id,data){const root=document.getElementById(id);root.replaceChildren();const badge=document.createElement('span');badge.className='team-badge';badge.style.setProperty('--team-bg',data.background);badge.style.setProperty('--team-text',data.text);badge.style.setProperty('--team-accent',data.accent);if(data.logo){const logo=document.createElement('img');logo.className='team-logo';logo.src='data:'+data.logo_mime+';base64,'+data.logo;logo.alt='';badge.appendChild(logo)}badge.appendChild(document.createTextNode(data.code));root.appendChild(badge)}
+function show(n){index=(n+matches.length)%matches.length;const m=matches[index];put('stage',m.stage);put('date',m.date);put('venue',m.venue);renderTeam('team',m.team_badge);renderTeam('opponent',m.opponent_badge);put('scores',m.scorecard);put('result',m.result);put('pom',m.player&&m.player!=='nan'?'Player of the match · '+m.player:'');put('count',String(index+1).padStart(2,'0')+' / '+String(matches.length).padStart(2,'0'));const card=document.querySelector('.card');card.classList.remove('enter');void card.offsetWidth;card.classList.add('enter');const dots=document.getElementById('dots');dots.replaceChildren();matches.forEach((_,i)=>{const d=document.createElement('button');d.className='dot'+(i===index?' active':'');d.setAttribute('aria-label','Show match '+(i+1));d.onclick=()=>show(i);dots.appendChild(d)});const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));clearTimeout(timer);timer=setTimeout(()=>show(index+1),5000)}
 document.getElementById('prev').onclick=()=>show(index-1);document.getElementById('next').onclick=()=>show(index+1);show(0);
 </script></body></html>""".replace("__MATCHES__", recent_payload)
             components.html(recent_html, height=336, scrolling=False)
@@ -425,7 +462,7 @@ elif section == "Match index":
         fixture_view = fixture_view[searchable]
     st.caption(f"{len(fixture_view)} of {len(match_index)} fixtures")
     st.dataframe(
-        display_team_columns(fixture_view.sort_values("date", ascending=False)[["date", "stage", "team", "opponent", "scorecard", "result", "player_of_match", "venue"]]),
+        style_team_columns(fixture_view.sort_values("date", ascending=False)[["date", "stage", "team", "opponent", "scorecard", "result", "player_of_match", "venue"]]),
         width="stretch",
         hide_index=True,
     )
@@ -463,17 +500,17 @@ elif section == "Match index":
         detail_tabs = st.tabs(["Innings", "Batting", "Bowling", "Overs", "Ball by ball"])
         with detail_tabs[0]:
             st.dataframe(
-                display_team_columns(selected_innings[["innings", "batting_team", "bowling_team", "runs", "wickets", "overs", "legal_balls", "run_rate", "fours", "sixes", "extras", "dot_balls"]]),
+                style_team_columns(selected_innings[["innings", "batting_team", "bowling_team", "runs", "wickets", "overs", "legal_balls", "run_rate", "fours", "sixes", "extras", "dot_balls"]]),
                 width="stretch",
                 hide_index=True,
             )
         with detail_tabs[1]:
-            st.dataframe(display_team_columns(selected_batting), width="stretch", hide_index=True)
+            st.dataframe(style_team_columns(selected_batting), width="stretch", hide_index=True)
         with detail_tabs[2]:
-            st.dataframe(display_team_columns(selected_bowling), width="stretch", hide_index=True)
+            st.dataframe(style_team_columns(selected_bowling), width="stretch", hide_index=True)
         with detail_tabs[3]:
             over_summary = summarize_overs(selected_deliveries)
-            st.dataframe(display_team_columns(over_summary), width="stretch", hide_index=True)
+            st.dataframe(style_team_columns(over_summary), width="stretch", hide_index=True)
         with detail_tabs[4]:
             delivery_view = selected_deliveries.copy()
             delivery_view["over"] += 1
@@ -489,7 +526,7 @@ elif section == "Match index":
             })
             delivery_columns = ["innings", "over_number", "delivery", "batting_team", "batter", "bowler", "non_striker", "runs_off_bat", "extras", "total_runs", "wides", "no_balls", "byes", "leg_byes", "penalty", "four", "six", "wicket_kind", "player_out", "fielders"]
             st.caption(f"{len(delivery_view)} deliveries across {len(selected_innings)} innings")
-            st.dataframe(display_team_columns(delivery_view[delivery_columns]), width="stretch", hide_index=True)
+            st.dataframe(style_team_columns(delivery_view[delivery_columns]), width="stretch", hide_index=True)
             st.download_button(
                 "Download this match's ball-by-ball CSV",
                 data=selected_deliveries.to_csv(index=False).encode("utf-8"),
@@ -620,7 +657,7 @@ elif section == "Batting Index":
             f'{team_abbreviation(best["team"])} · strike rate {float(best["strike_rate"]):.1f}</p></div>',
             unsafe_allow_html=True,
         )
-    st.dataframe(display_team_columns(player_view.sort_values("runs", ascending=False)), width="stretch", hide_index=True)
+    st.dataframe(style_team_columns(player_view.sort_values("runs", ascending=False)), width="stretch", hide_index=True)
     st.markdown('<div class="section-title">Your local data</div>', unsafe_allow_html=True)
     st.caption("Season records are stored in the local SQLite database.")
 elif section == "Bowling index":
@@ -636,11 +673,11 @@ elif section == "Bowling index":
         wickets_col.markdown(f'<div class="metric"><div class="metric-label">WICKET LEADER</div><div class="metric-value">{leader["bowler"]}</div><div class="metric-detail">{int(leader["wickets"])} wickets · {team_abbreviation(leader["team"])}</div></div>', unsafe_allow_html=True)
         economy_col.markdown(f'<div class="metric"><div class="metric-label">ECONOMY</div><div class="metric-value">{float(leader["economy"]):.2f}</div><div class="metric-detail">leader row economy</div></div>', unsafe_allow_html=True)
         average_col.markdown(f'<div class="metric"><div class="metric-label">BOWLING AVERAGE</div><div class="metric-value">{float(leader["average"]):.2f}</div><div class="metric-detail">runs per wicket</div></div>', unsafe_allow_html=True)
-    st.dataframe(display_team_columns(bowler_view.sort_values("wickets", ascending=False)), width="stretch", hide_index=True)
+    st.dataframe(style_team_columns(bowler_view.sort_values("wickets", ascending=False)), width="stretch", hide_index=True)
     st.caption("Season records are stored in the local SQLite database.")
 elif section == "Team table":
     heading("2026 SEASON", "Team table", "Season standings and run-rate totals derived from recorded match innings.")
-    st.dataframe(display_team_columns(team_stats.sort_values(["points", "net_run_rate"], ascending=[False, False])), width="stretch", hide_index=True)
+    st.dataframe(style_team_columns(team_stats.sort_values(["points", "net_run_rate"], ascending=[False, False])), width="stretch", hide_index=True)
 elif section == "Fielding index":
     heading("2026 SEASON", "Fielding index", "Recorded catches, stumpings, and run-outs by player.")
-    st.dataframe(display_team_columns(fielding.sort_values(["catches", "stumpings", "run_outs"], ascending=False)), width="stretch", hide_index=True)
+    st.dataframe(style_team_columns(fielding.sort_values(["catches", "stumpings", "run_outs"], ascending=False)), width="stretch", hide_index=True)
