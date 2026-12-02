@@ -11,20 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cricket_assistant.data_store import load_cached_vectors, save_cached_vectors
+from cricket_assistant.team_names import TEAM_ABBREVIATIONS, TEAM_ALIASES
 
 import numpy as np
 import pandas as pd
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
-TEAM_ALIASES = {
-    "Chennai Super Kings": ("CSK", "Chennai"), "Delhi Capitals": ("DC", "Delhi"),
-    "Gujarat Titans": ("GT", "Gujarat"), "Kolkata Knight Riders": ("KKR", "Kolkata"),
-    "Lucknow Super Giants": ("LSG", "Lucknow"), "Mumbai Indians": ("MI", "Mumbai"),
-    "Punjab Kings": ("PBKS", "Kings XI Punjab", "KXIP", "Punjab"),
-    "Rajasthan Royals": ("RR", "Rajasthan"),
-    "Royal Challengers Bengaluru": ("RCB", "Royal Challengers Bangalore", "Bengaluru", "Bangalore"),
-    "Sunrisers Hyderabad": ("SRH", "Hyderabad"),
-}
 COMMON_TEAM_WORDS = {"royal", "super", "kings", "knight", "riders", "capitals", "titans", "indians", "giants", "royals", "sunrisers", "challengers"}
 
 
@@ -164,7 +156,7 @@ class RagRetriever:
 
     @staticmethod
     def _team_mentioned(query: str, team: str) -> bool:
-        names = (team, *TEAM_ALIASES.get(team, ()))
+        names = (team, TEAM_ABBREVIATIONS.get(team, ""), *TEAM_ALIASES.get(team, ()))
         if any(re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", query, re.I) for name in names):
             return True
         query_words = _tokens(query)

@@ -6,6 +6,7 @@ import re
 import pandas as pd
 
 from cricket_assistant.rag_retriever import RagRetriever
+from cricket_assistant.team_names import TEAM_ABBREVIATIONS
 
 
 def _recent_turns(history: pd.DataFrame | None) -> str:
@@ -160,6 +161,9 @@ def _context_prompt(
     roster_evidence = "\n".join(document.text for document in roster_rows)
     roster_names = sorted({str(document.row.get("player", "")).strip() for document in roster_rows if str(document.row.get("player", "")).strip()})
     roster_name_evidence = ", ".join(roster_names)
+    team_code_guide = "; ".join(
+        f"{code} = {team}" for team, code in TEAM_ABBREVIATIONS.items()
+    )
     roster_instruction = (
         "For a team player question, interpret it as players with recorded appearances in IPL 2026. "
         "The word players includes batting records from the batters table and bowling records from the bowlers table. "
@@ -176,6 +180,8 @@ def _context_prompt(
 Answer only from the retrieved database evidence below. Use recent conversation solely to resolve follow-up references, never as factual evidence. Never answer from model memory or invent missing facts. If evidence does not support an answer, say so and ask one concise clarification when it would help.
 
 Interpret a request for players to include both batters and bowlers. Use batting records from the batters table and bowling records from the bowlers table; a player need not have batting statistics to be included in a team's player list.
+
+Recognize these IPL team abbreviations in questions and resolve them to the full canonical team names used in the database: {team_code_guide}. Treat an abbreviation such as CSK or RCB as an exact team reference, including in comparisons and follow-up questions.
 
 Use exact values from evidence. Cite the match date, teams, innings, or match_id when available. The team_stats table contains season wins and losses; use those fields when asked for a team's record and do not claim they are missing if they appear in evidence. Distinguish batter runs from team runs, batter balls faced from legal balls, and bowler-credited wickets from other dismissals. When asked for the highest scorer in each team, use the supplied per-team top-scoring batter rows and report each team. When asked for the lowest-scoring match, define the comparison as combined runs across its innings unless the question specifically asks for an innings or team total; report both innings scores and match date. For other leaderboards, identify the metric and season or match scope. For player or team comparisons, compare like measures over the same scope and state dates or sample sizes when available. For questions asking which team performed worst, state the evidence and criterion (such as fewest wins, points, or lowest net run rate) instead of making an unsupported broad claim. For strategic suggestions, separate measured evidence from conditional judgment, note that pitch, toss, injuries, and live form are not supplied, and never promise a result. The source data is historical Cricsheet season data, not a live feed.
 {roster_instruction}

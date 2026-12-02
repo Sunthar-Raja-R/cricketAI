@@ -34,6 +34,14 @@ from cricket_assistant.data_store import (
     summarize_overs,
     load_team_stats,
 )
+from cricket_assistant.team_names import (
+    TEAM_ABBREVIATIONS,
+    display_team_columns,
+    team_abbreviation,
+    team_search_mask,
+    team_selector_label,
+    shorten_team_names,
+)
 
 
 ROOT = Path(__file__).parent
@@ -165,7 +173,7 @@ player_portraits = load_player_portraits()
 scorecards: dict[str, str] = {}
 for match_id, match_innings in innings.groupby("match_id", sort=False):
     scorecards[str(match_id)] = " · ".join(
-        f"{row.batting_team} {int(row.runs)}/{int(row.wickets)} ({row.overs:g} ov)"
+        f"{team_abbreviation(row.batting_team)} {int(row.runs)}/{int(row.wickets)} ({row.overs:g} ov)"
         for row in match_innings.sort_values("innings").itertuples(index=False)
     )
 match_index = matches.copy()
@@ -190,6 +198,8 @@ with st.sidebar:
     season = dataset_metadata.iloc[0]["season"] if not dataset_metadata.empty else "unavailable"
     st.caption(f"IPL {season} · {len(matches)} matches · {len(batters)} batters · {len(bowlers)} bowlers")
     st.caption(f"{len(deliveries):,} ball-by-ball records · SQLite storage")
+    with st.expander("Team abbreviations"):
+        st.caption("\n".join(f"{code} — {team}" for team, code in TEAM_ABBREVIATIONS.items()))
     api_sync = api_tables.get("source_metadata", pd.DataFrame())
     if not api_sync.empty:
         synced = api_sync.iloc[0]
@@ -243,7 +253,7 @@ if section == "Match centre":
         image_record = portrait_lookup.get(player["player"])
         slideshow_players.append({
             "name": PLAYER_DISPLAY_NAMES.get(player["player"], player["player"]),
-            "team": player["team"], "kind": "BATTER" if player["kind"] == "batting" else "BOWLER",
+            "team": team_abbreviation(player["team"]), "kind": "BATTER" if player["kind"] == "batting" else "BOWLER",
             "primary_label": player["primary_label"], "primary": f"{player['primary']:,}",
             "secondary_label": player["secondary_label"], "secondary": player["secondary"],
             "image": base64.b64encode(image_record[0]).decode("ascii") if image_record else "",
@@ -295,7 +305,7 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
 </script></body></html>""".replace("__PLAYERS__", player_payload)
     components.html(carousel_html, height=286, scrolling=False)
     controls = st.columns([1, 1])
-    selected_team = controls[0].selectbox("Team", team_options)
+    selected_team = controls[0].selectbox("Team", team_options, format_func=team_selector_label)
     selected_stage = controls[1].selectbox("Stage", ["All stages", "League", "Playoffs"])
 
     filtered = match_index.copy()
@@ -364,8 +374,9 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
             recent_matches = [
                 {
                     "date": str(row.date), "stage": str(row.stage), "venue": str(row.venue),
-                    "team": str(row.team), "opponent": str(row.opponent),
-                    "scorecard": str(row.scorecard), "result": str(row.result),
+                    "team": team_abbreviation(row.team), "opponent": team_abbreviation(row.opponent),
+                    "scorecard": shorten_team_names(row.scorecard),
+                    "result": shorten_team_names(row.result),
                     "player": str(row.player_of_match),
                 }
                 for row in recent.itertuples(index=False)
@@ -400,7 +411,7 @@ elif section == "Match index":
     heading("FIXTURES · SCORECARDS · BALL BY BALL", "Match index", "Browse every fixture, then open its innings, batting, bowling, over, and delivery details.")
     filters = st.columns([1, 1, 2])
     stage_filter = filters[0].selectbox("Stage", ["All stages", "League", "Playoffs"])
-    team_filter = filters[1].selectbox("Team", team_options)
+    team_filter = filters[1].selectbox("Team", team_options, format_func=team_selector_label)
     fixture_search = filters[2].text_input("Search fixtures", placeholder="Opponent, venue, player, or date")
     fixture_view = match_index.copy()
     if stage_filter == "League":
@@ -410,11 +421,11 @@ elif section == "Match index":
     if team_filter != "All teams":
         fixture_view = fixture_view[(fixture_view["team"] == team_filter) | (fixture_view["opponent"] == team_filter)]
     if fixture_search.strip():
-        searchable = fixture_view.astype(str).apply(lambda column: column.str.contains(fixture_search.strip(), case=False, na=False)).any(axis=1)
+        searchable = team_search_mask(fixture_view, fixture_search.strip())
         fixture_view = fixture_view[searchable]
     st.caption(f"{len(fixture_view)} of {len(match_index)} fixtures")
     st.dataframe(
-        fixture_view.sort_values("date", ascending=False)[["date", "stage", "team", "opponent", "scorecard", "result", "player_of_match", "venue"]],
+        display_team_columns(fixture_view.sort_values("date", ascending=False)[["date", "stage", "team", "opponent", "scorecard", "result", "player_of_match", "venue"]]),
         width="stretch",
         hide_index=True,
     )
@@ -423,7 +434,7 @@ elif section == "Match index":
     else:
         fixture_options = fixture_view.sort_values("date", ascending=False)
         fixture_labels = {
-            str(row.match_id): f"{row.date} · {row.team} v {row.opponent} · {row.venue}"
+            str(row.match_id): f"{row.date} · {team_abbreviation(row.team)} v {team_abbreviation(row.opponent)} · {row.venue}"
             for row in fixture_options.itertuples(index=False)
         }
         selected_match_id = st.selectbox(
@@ -439,12 +450,12 @@ elif section == "Match index":
         selected_deliveries = deliveries[deliveries["match_id"].astype(str).eq(selected_match_id)].sort_values(["innings", "over", "ball"])
 
         st.markdown('<div class="section-title">Match details</div>', unsafe_allow_html=True)
-        st.caption(f"{selected_match['date']} · {selected_match['stage']} · {selected_match['venue']} · {selected_match['result']} · Player of the match: {selected_match['player_of_match']}")
+        st.caption(f"{selected_match['date']} · {selected_match['stage']} · {selected_match['venue']} · {shorten_team_names(selected_match['result'])} · Player of the match: {selected_match['player_of_match']}")
         score_columns = st.columns(max(1, len(selected_innings)))
         for index, row in enumerate(selected_innings.itertuples(index=False)):
             with score_columns[index]:
                 metric(
-                    f"Innings {row.innings} · {row.batting_team}",
+                    f"Innings {row.innings} · {team_abbreviation(row.batting_team)}",
                     f"{int(row.runs)}/{int(row.wickets)}",
                     f"{row.overs:g} overs · RR {row.run_rate:.2f} · {int(row.fours)} fours · {int(row.sixes)} sixes",
                 )
@@ -452,17 +463,17 @@ elif section == "Match index":
         detail_tabs = st.tabs(["Innings", "Batting", "Bowling", "Overs", "Ball by ball"])
         with detail_tabs[0]:
             st.dataframe(
-                selected_innings[["innings", "batting_team", "bowling_team", "runs", "wickets", "overs", "legal_balls", "run_rate", "fours", "sixes", "extras", "dot_balls"]],
+                display_team_columns(selected_innings[["innings", "batting_team", "bowling_team", "runs", "wickets", "overs", "legal_balls", "run_rate", "fours", "sixes", "extras", "dot_balls"]]),
                 width="stretch",
                 hide_index=True,
             )
         with detail_tabs[1]:
-            st.dataframe(selected_batting, width="stretch", hide_index=True)
+            st.dataframe(display_team_columns(selected_batting), width="stretch", hide_index=True)
         with detail_tabs[2]:
-            st.dataframe(selected_bowling, width="stretch", hide_index=True)
+            st.dataframe(display_team_columns(selected_bowling), width="stretch", hide_index=True)
         with detail_tabs[3]:
             over_summary = summarize_overs(selected_deliveries)
-            st.dataframe(over_summary, width="stretch", hide_index=True)
+            st.dataframe(display_team_columns(over_summary), width="stretch", hide_index=True)
         with detail_tabs[4]:
             delivery_view = selected_deliveries.copy()
             delivery_view["over"] += 1
@@ -478,7 +489,7 @@ elif section == "Match index":
             })
             delivery_columns = ["innings", "over_number", "delivery", "batting_team", "batter", "bowler", "non_striker", "runs_off_bat", "extras", "total_runs", "wides", "no_balls", "byes", "leg_byes", "penalty", "four", "six", "wicket_kind", "player_out", "fielders"]
             st.caption(f"{len(delivery_view)} deliveries across {len(selected_innings)} innings")
-            st.dataframe(delivery_view[delivery_columns], width="stretch", hide_index=True)
+            st.dataframe(display_team_columns(delivery_view[delivery_columns]), width="stretch", hide_index=True)
             st.download_button(
                 "Download this match's ball-by-ball CSV",
                 data=selected_deliveries.to_csv(index=False).encode("utf-8"),
@@ -599,17 +610,17 @@ elif section == "Batting Index":
     search_player = st.text_input("Search batting index", placeholder="Batter name or team")
     player_view = batters.copy()
     if search_player.strip():
-        mask = player_view.astype(str).apply(lambda column: column.str.contains(search_player.strip(), case=False, na=False)).any(axis=1)
+        mask = team_search_mask(player_view, search_player.strip())
         player_view = player_view[mask]
     if not player_view.empty:
         best = player_view.sort_values("runs", ascending=False).iloc[0]
         st.markdown(
             f'<div class="hero"><div class="eyebrow">LEADING RUN-SCORER IN THIS VIEW</div>'
             f'<h2>{best["player"]}</h2><p>{int(best["runs"])} runs across {int(best["matches"])} matches · '
-            f'{best["team"]} · strike rate {float(best["strike_rate"]):.1f}</p></div>',
+            f'{team_abbreviation(best["team"])} · strike rate {float(best["strike_rate"]):.1f}</p></div>',
             unsafe_allow_html=True,
         )
-    st.dataframe(player_view.sort_values("runs", ascending=False), width="stretch", hide_index=True)
+    st.dataframe(display_team_columns(player_view.sort_values("runs", ascending=False)), width="stretch", hide_index=True)
     st.markdown('<div class="section-title">Your local data</div>', unsafe_allow_html=True)
     st.caption("Season records are stored in the local SQLite database.")
 elif section == "Bowling index":
@@ -617,19 +628,19 @@ elif section == "Bowling index":
     search_bowler = st.text_input("Search bowlers", placeholder="Bowler name or team")
     bowler_view = bowlers.copy()
     if search_bowler.strip():
-        mask = bowler_view.astype(str).apply(lambda column: column.str.contains(search_bowler.strip(), case=False, na=False)).any(axis=1)
+        mask = team_search_mask(bowler_view, search_bowler.strip())
         bowler_view = bowler_view[mask]
     if not bowler_view.empty:
         leader = bowler_view.sort_values(["wickets", "economy"], ascending=[False, True]).iloc[0]
         wickets_col, economy_col, average_col = st.columns(3)
-        wickets_col.markdown(f'<div class="metric"><div class="metric-label">WICKET LEADER</div><div class="metric-value">{leader["bowler"]}</div><div class="metric-detail">{int(leader["wickets"])} wickets · {leader["team"]}</div></div>', unsafe_allow_html=True)
+        wickets_col.markdown(f'<div class="metric"><div class="metric-label">WICKET LEADER</div><div class="metric-value">{leader["bowler"]}</div><div class="metric-detail">{int(leader["wickets"])} wickets · {team_abbreviation(leader["team"])}</div></div>', unsafe_allow_html=True)
         economy_col.markdown(f'<div class="metric"><div class="metric-label">ECONOMY</div><div class="metric-value">{float(leader["economy"]):.2f}</div><div class="metric-detail">leader row economy</div></div>', unsafe_allow_html=True)
         average_col.markdown(f'<div class="metric"><div class="metric-label">BOWLING AVERAGE</div><div class="metric-value">{float(leader["average"]):.2f}</div><div class="metric-detail">runs per wicket</div></div>', unsafe_allow_html=True)
-    st.dataframe(bowler_view.sort_values("wickets", ascending=False), width="stretch", hide_index=True)
+    st.dataframe(display_team_columns(bowler_view.sort_values("wickets", ascending=False)), width="stretch", hide_index=True)
     st.caption("Season records are stored in the local SQLite database.")
 elif section == "Team table":
     heading("2026 SEASON", "Team table", "Season standings and run-rate totals derived from recorded match innings.")
-    st.dataframe(team_stats.sort_values(["points", "net_run_rate"], ascending=[False, False]), width="stretch", hide_index=True)
+    st.dataframe(display_team_columns(team_stats.sort_values(["points", "net_run_rate"], ascending=[False, False])), width="stretch", hide_index=True)
 elif section == "Fielding index":
     heading("2026 SEASON", "Fielding index", "Recorded catches, stumpings, and run-outs by player.")
-    st.dataframe(fielding.sort_values(["catches", "stumpings", "run_outs"], ascending=False), width="stretch", hide_index=True)
+    st.dataframe(display_team_columns(fielding.sort_values(["catches", "stumpings", "run_outs"], ascending=False)), width="stretch", hide_index=True)
