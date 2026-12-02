@@ -96,34 +96,59 @@ def _context_prompt(
     player_group = retriever._player_group(question)
     team_name = retriever._team_name(question)
     matchup_teams = retriever._team_names(question)
-    is_matchup_query = len(matchup_teams) >= 2 and bool(re.search(r"\b(vs?\.?|versus|against|between|match(?:es)?|played)\b", question, re.I))
+    is_matchup_query = len(matchup_teams) >= 2 and bool(re.search(r"\b(vs?\.?|versus|against|between|match(?:es)?|played|compare|comparison|performance|performances|head[ -]to[ -]head)\b", question, re.I))
     is_team_player_query = bool(team_name and player_group in {"all", "batters", "bowlers"})
     is_roster_query = bool(player_group == "all" and team_name)
+    is_direct_stat_question = bool(re.search(
+        r"\b(highest|top|leading|most|lowest|least|smallest|minimum|maximum|wins?|losses?|standings|scoring match|each team)\b",
+        question,
+        re.I,
+    ))
     # Old assistant answers can incorrectly claim that roster data is missing.
     # Do not let that stale claim compete with the current database evidence.
-    recent = "No previous conversation." if is_roster_query else _recent_turns(history)
+    recent = "No previous conversation." if is_roster_query or is_direct_stat_question else _recent_turns(history)
     explicit_player = retriever._player_name(question)
     explicit_stage = retriever._playoff_stage(question)
     # Prior turns resolve vague follow-ups only. When the current message names
     # a player or asks for a team roster, they cannot override its exact filters.
-    if is_team_player_query or team_name or is_matchup_query or explicit_player or explicit_stage:
+    if is_team_player_query or team_name or is_matchup_query or explicit_player or explicit_stage or is_direct_stat_question:
         recent = "No previous conversation."
-    reference = question if is_team_player_query or team_name or is_matchup_query or explicit_player or explicit_stage else f"{recent}\n{question}"
+    reference = question if is_team_player_query or team_name or is_matchup_query or explicit_player or explicit_stage or is_direct_stat_question else f"{recent}\n{question}"
     if re.search(r"\b\d{4}-\d{2}-\d{2}\b|\bmatch[_\s-]*id\s*[:#=]?\s*\d+\b", question, re.I):
         reference = question
     is_ball_by_ball = bool(re.search(r"ball[ -]?by[ -]?ball", question, re.I))
     is_exact_player_query = retriever._player_name(reference) is not None
     is_exact_stage_query = retriever._playoff_stage(reference) is not None
     is_exact_team_query = retriever._team_name(reference) is not None
-    evidence = retriever.context(
-        reference,
-        per_source=6,
-        delivery_limit=60 if is_ball_by_ball else 15,
-        # Exact structured filters avoid embedding calls and pass matching database
-        # rows to Gemini for answer generation.
-        embedding_client=None if is_exact_team_query or is_matchup_query or is_exact_player_query or is_exact_stage_query else embedding_client,
-        embedding_model=embedding_model,
+    structured_query = bool(
+        is_exact_team_query or is_matchup_query or is_exact_player_query or is_exact_stage_query
+        or re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful)\b", reference, re.I)
+        or re.search(r"\b(over|innings?|match[_\s-]*id|\d{4}-\d{2}-\d{2})\b", reference, re.I)
     )
+    try:
+        evidence = retriever.context(
+            reference,
+            per_source=6,
+            delivery_limit=60 if is_ball_by_ball or re.search(r"\bover\b", reference, re.I) else 15,
+            # Structured selectors avoid an unnecessary embedding API request;
+            # Gemini still writes the final answer from these database records.
+            embedding_client=None if structured_query else embedding_client,
+            embedding_model=embedding_model,
+        )
+    except Exception as error:
+        # Embedding quota may be exhausted separately from generation quota. Keep
+        # the retrieval path available with lexical ranking, then still ask Gemini.
+        embedding_error = str(error).casefold()
+        error_status = str(getattr(error, "status", "")).upper()
+        error_code = str(getattr(error, "code", "")).upper()
+        service_failure = (
+            error_status in {"429", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED"}
+            or error_code in {"429", "RESOURCE_EXHAUSTED", "500", "502", "503", "504"}
+            or any(marker in embedding_error for marker in ("quota", "resource_exhausted", "429", "503", "504", "timed out", "timeout", "connection"))
+        )
+        if not service_failure:
+            raise
+        evidence = retriever.context(reference, per_source=6, delivery_limit=60, embedding_client=None)
     roster_team = retriever._roster_team(reference) if is_roster_query else None
     roster_rows = []
     if roster_team:
@@ -152,7 +177,7 @@ Answer only from the retrieved database evidence below. Use recent conversation 
 
 Interpret a request for players to include both batters and bowlers. Use batting records from the batters table and bowling records from the bowlers table; a player need not have batting statistics to be included in a team's player list.
 
-Use exact values from evidence. Cite the match date, teams, innings, or match_id when available. Distinguish batter runs from team runs, batter balls faced from legal balls, and bowler-credited wickets from other dismissals. For strategic suggestions, separate measured evidence from conditional judgment, note that pitch, toss, injuries, and live form are not supplied, and never promise a result. The source data is historical Cricsheet season data, not a live feed.
+Use exact values from evidence. Cite the match date, teams, innings, or match_id when available. The team_stats table contains season wins and losses; use those fields when asked for a team's record and do not claim they are missing if they appear in evidence. Distinguish batter runs from team runs, batter balls faced from legal balls, and bowler-credited wickets from other dismissals. When asked for the highest scorer in each team, use the supplied per-team top-scoring batter rows and report each team. When asked for the lowest-scoring match, define the comparison as combined runs across its innings unless the question specifically asks for an innings or team total; report both innings scores and match date. For other leaderboards, identify the metric and season or match scope. For player or team comparisons, compare like measures over the same scope and state dates or sample sizes when available. For questions asking which team performed worst, state the evidence and criterion (such as fewest wins, points, or lowest net run rate) instead of making an unsupported broad claim. For strategic suggestions, separate measured evidence from conditional judgment, note that pitch, toss, injuries, and live form are not supplied, and never promise a result. The source data is historical Cricsheet season data, not a live feed.
 {roster_instruction}
 
 RECENT CONVERSATION:

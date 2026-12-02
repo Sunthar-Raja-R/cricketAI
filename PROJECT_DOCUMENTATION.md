@@ -8,13 +8,13 @@ The schema includes `matches`, `innings`, `deliveries`, `batters`, `bowlers`, `m
 
 ## RAG flow
 
-1. API-synced SQLite rows are converted into evidence documents; ball-by-ball deliveries are grouped by match, innings, and over. Exact roster, player-stat, and named playoff-stage requests filter these rows directly before generation.
-2. Broad questions use Gemini's `gemini-embedding-001` (configurable with `GEMINI_EMBEDDING_MODEL`) to embed the corpus and question. Exact roster, player-stat, and named playoff-stage questions skip the embedding request.
+1. API-synced SQLite rows are converted into evidence documents; ball-by-ball deliveries are grouped by match, innings, and over. Team aliases and conservative fuzzy matching resolve common name variants and typos. Exact roster, per-team batting leaderboard, player-stat, standings, low-scoring match, comparison, and scoped match requests filter or rank these rows directly before generation. Match scorecards aggregate the stored innings totals for low-score comparisons.
+2. Broad questions use Gemini's `gemini-embedding-001` (configurable with `GEMINI_EMBEDDING_MODEL`) to embed the corpus and question. Dense vector ranking is combined with keyword ranking. Exact structured requests skip embedding calls when their database filters can select the relevant evidence directly.
 3. Cached corpus vectors are stored in `rag_embeddings`, keyed by model and a content fingerprint. A changed corpus produces a new fingerprint and embedding set.
-4. Exact match ID, date, innings, and over constraints narrow candidates when present; cosine similarity ranks the remaining evidence.
+4. Exact match ID, date, innings, and over constraints narrow candidates when present. Reciprocal-rank fusion combines vector and keyword results for broad questions. If the embedding API is rate-limited, keyword retrieval can still supply records to Gemini.
 5. Only retrieved database evidence is factual input to Gemini. Recent conversation is used only to resolve vague follow-up references; it is not factual evidence. The model is instructed to avoid unsupported facts and to state when evidence is absent.
 
-Generation uses `GEMINI_MODEL` (default `gemini-3.5-flash-lite`) and `GEMINI_API_KEY`. Timeouts are configured with `GEMINI_TIMEOUT_MS`. Failed requests are not saved as answers; rate-limit errors are displayed separately from temporary service outages.
+Generation uses `GEMINI_MODEL` (default `gemini-3.5-flash-lite`) and `GEMINI_API_KEY`. Timeouts are configured with `GEMINI_TIMEOUT_MS`. Failed requests are not saved as answers; a daily quota error links to Google AI Studio usage and limits. Code changes cannot replenish an exhausted Google project quota. The model is prompted to give evidence-based leaderboards, comparisons, match summaries, and conditional tactical suggestions. This improves retrieval and prompting; it does not fine-tune or train Gemini.
 
 Analyst conversations are stored separately in SQLite. The **New chat** action creates a fresh thread, the conversation picker reopens saved threads, and **Clear chat** removes only the selected thread's messages.
 

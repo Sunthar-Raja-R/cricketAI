@@ -65,6 +65,7 @@ st.markdown(
     :root { --ink:#15263b; --muted:#63748a; --paper:#f3f7fb; --line:#dce6f0; --blue:#1769aa; --yellow:#f2c94c; --yellow-soft:#fff8df; --surface:#ffffff; }
     html, body, [class*="css"] { font-family:'DM Sans',sans-serif; color:var(--ink); }
     .stApp { background:linear-gradient(180deg,#ffffff 0%,var(--paper) 100%); }
+    @keyframes boundary-rise { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:translateY(0); } }
     [data-testid="stHeader"] { background:transparent; }
     [data-testid="stSidebar"] { background:#122a45; border-right:1px solid #294968; }
     [data-testid="stSidebar"] * { color:#f4f8fc; }
@@ -78,21 +79,24 @@ st.markdown(
     .eyebrow { color:var(--blue); text-transform:uppercase; font-size:11px; font-weight:700; letter-spacing:1px; }
     .page-title { font:600 39px 'Space Grotesk',sans-serif; line-height:1.12; margin:5px 0 7px; color:var(--ink); }
     .subhead { color:var(--muted); margin:0 0 22px; font-size:14px; }
-    .hero { background:linear-gradient(115deg,#123a60 0%,#175b8a 72%,#244d70 100%); color:#f7fbff; padding:27px 30px; border-radius:10px; position:relative; overflow:hidden; margin:4px 0 22px; }
+    .hero { background:linear-gradient(115deg,#123a60 0%,#175b8a 72%,#244d70 100%); color:#f7fbff; padding:27px 30px; border-radius:10px; position:relative; overflow:hidden; margin:4px 0 22px; animation:boundary-rise .45s ease-out both; }
     .hero:after { content:'BOUNDARY'; position:absolute; right:20px; bottom:-24px; color:rgba(255,255,255,.07); font:700 82px 'Space Grotesk',sans-serif; }
     .hero .eyebrow { color:var(--yellow); }
     .hero h2 { color:#fff; font:600 29px 'Space Grotesk',sans-serif; margin:5px 0 7px; }
     .hero p { color:#e0edf8; margin:0; max-width:620px; font-size:14px; }
-    .metric { background:var(--surface); border:1px solid var(--line); border-radius:9px; padding:15px 17px; min-height:94px; box-shadow:0 3px 12px rgba(21,49,78,.045); }
+    .metric { background:var(--surface); border:1px solid var(--line); border-radius:9px; padding:15px 17px; min-height:94px; box-shadow:0 3px 12px rgba(21,49,78,.045); animation:boundary-rise .45s ease-out both; transition:transform .2s ease,box-shadow .2s ease,border-color .2s ease; }
+    .metric:hover { transform:translateY(-3px); border-color:#bfd6e8; box-shadow:0 9px 22px rgba(21,49,78,.10); }
     .metric-label { color:var(--muted); text-transform:uppercase; font-size:10px; font-weight:700; letter-spacing:.7px; }
     .metric-value { color:var(--ink); font:600 27px 'Space Grotesk',sans-serif; margin-top:5px; overflow-wrap:anywhere; }
     .metric-detail { color:var(--muted); font-size:11px; margin-top:1px; }
     .section-title { font:600 20px 'Space Grotesk',sans-serif; margin:20px 0 9px; }
-    .panel { background:var(--surface); border:1px solid var(--line); border-radius:9px; padding:16px 18px; }
+    .panel { background:var(--surface); border:1px solid var(--line); border-radius:9px; padding:16px 18px; animation:boundary-rise .45s ease-out both; transition:transform .2s ease,box-shadow .2s ease; }
+    .panel:hover { transform:translateY(-2px); box-shadow:0 8px 20px rgba(21,49,78,.08); }
     .callout { border-left:3px solid var(--yellow); background:var(--yellow-soft); padding:12px 14px; color:#594a20; border-radius:0 7px 7px 0; font-size:13px; }
     div[data-testid="stDataFrame"] { border:1px solid var(--line); border-radius:8px; overflow:hidden; }
     .stButton button[kind="primary"] { background:var(--blue); border:0; }
-    .stButton button { border-radius:7px; }
+    .stButton button { border-radius:7px; transition:transform .16s ease,box-shadow .16s ease; }
+    .stButton button:hover { transform:translateY(-1px); box-shadow:0 4px 12px rgba(23,105,170,.12); }
     .stChatMessage { background:var(--surface); border:1px solid var(--line); border-radius:9px; }
     [data-testid="stChatMessage"] { padding:1rem 1.1rem; box-shadow:0 4px 16px rgba(21,49,78,.035); }
     [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] { line-height:1.7; }
@@ -106,6 +110,7 @@ st.markdown(
     [data-testid="stButton"] button[kind="secondary"]:hover { border-color:#1769aa; color:#1769aa; background:#f5faff; }
     .stCaption { color:var(--muted); }
     .block-container { padding-top:1.75rem; padding-bottom:2.5rem; }
+    @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; scroll-behavior:auto !important; transition-duration:.01ms !important; } }
     [data-testid="stTextInput"] input, [data-testid="stChatInput"] textarea { color:var(--ink); }
     [data-testid="stTextInput"] input::placeholder, [data-testid="stChatInput"] textarea::placeholder { color:#75817b; opacity:1; }
     @media (max-width:700px) { .block-container {padding-left:1rem; padding-right:1rem;} .page-title {font-size:32px;} .hero {padding:22px 20px;} .hero:after {font-size:48px; right:6px;} }
@@ -312,7 +317,7 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
     cards[2].markdown(f'<div class="metric"><div class="metric-label">LEAGUE / PLAYOFFS</div><div class="metric-value">{league_count} / {playoff_count}</div><div class="metric-detail">season fixtures</div></div>', unsafe_allow_html=True)
     cards[3].markdown(f'<div class="metric"><div class="metric-label">SIXES</div><div class="metric-value">{sixes:,}</div><div class="metric-detail">in this view</div></div>', unsafe_allow_html=True)
 
-    left, right = st.columns([1.1, 1])
+    left, right = st.columns([1, 1.15])
     with left:
         st.markdown('<div class="section-title">Runs per match</div>', unsafe_allow_html=True)
         if filtered_innings.empty:
@@ -368,14 +373,15 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
             recent_payload = json.dumps(recent_matches, ensure_ascii=True).replace("</", "<\\/")
             recent_html = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{box-sizing:border-box}body{margin:0;padding:2px;font-family:Arial,sans-serif;color:#172b40}
-.card{height:306px;border:1px solid #dce6f0;border-radius:14px;background:linear-gradient(145deg,#fff 0%,#f7fbff 100%);box-shadow:0 7px 25px #18395712;padding:20px 22px;display:flex;flex-direction:column;overflow:hidden}
+.card{height:326px;border:1px solid #dce6f0;border-radius:14px;background:linear-gradient(145deg,#fff 0%,#f7fbff 100%);box-shadow:0 7px 25px #18395712;padding:20px 22px;display:flex;flex-direction:column;overflow:hidden}
+@keyframes card-enter{from{opacity:.65;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}.card.enter{animation:card-enter .28s ease-out}
 .top{display:flex;align-items:center;justify-content:space-between;gap:8px}.badge{font-size:10px;letter-spacing:1.3px;text-transform:uppercase;color:#1769aa;font-weight:700;background:#eaf4fb;padding:6px 9px;border-radius:20px}.date{font-size:12px;color:#738397}
-.venue{font-size:12px;color:#738397;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.venue{font-size:12px;color:#738397;margin-top:8px;line-height:1.45;white-space:normal;overflow-wrap:anywhere;min-height:34px}
 .teams{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:9px;margin-top:18px}.team{font-size:16px;font-weight:700;line-height:1.25;color:#172b40;overflow-wrap:anywhere}.team:last-child{text-align:right}.vs{font-size:11px;font-weight:700;color:#8b99a8}
 .scores{margin-top:15px;padding:12px 13px;border-radius:9px;background:#f0f5f9;color:#52677d;font-size:12px;line-height:1.65;min-height:54px}
 .result{font-size:14px;font-weight:700;color:#1769aa;margin-top:12px;line-height:1.35}.pom{font-size:11px;color:#738397;margin-top:6px}
 .bottom{display:flex;align-items:center;justify-content:space-between;margin-top:auto;padding-top:12px}.count{font-size:11px;color:#8291a0;font-weight:600}.controls{display:flex;align-items:center;gap:9px}.arrow{height:31px;width:31px;border:1px solid #d5e2ec;border-radius:50%;background:white;color:#1a5e8b;font-size:18px;cursor:pointer}.arrow:hover{background:#eaf4fb}.dots{display:flex;gap:5px}.dot{border:0;width:7px;height:7px;padding:0;border-radius:8px;background:#cbd8e2;cursor:pointer}.dot.active{width:19px;background:#1769aa}.progress{height:3px;background:#edf2f6;margin-top:7px;border-radius:4px;overflow:hidden}.bar{height:100%;width:0;background:#e8b83f}
-@media(max-width:600px){.card{height:286px;padding:16px}.teams{margin-top:14px}.team{font-size:14px}.scores{font-size:11px}}
+@media(max-width:600px){.card{height:326px;padding:16px}.teams{margin-top:14px}.team{font-size:14px}.scores{font-size:11px}}
 </style></head><body><div class="card" role="region" aria-label="Recent match results slideshow">
 <div class="top"><span class="badge" id="stage"></span><span class="date" id="date"></span></div><div class="venue" id="venue"></div>
 <div class="teams"><div class="team" id="team"></div><span class="vs">VS</span><div class="team" id="opponent"></div></div>
@@ -383,10 +389,10 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
 <div class="bottom"><div class="count" id="count"></div><div class="controls"><button class="arrow" id="prev" aria-label="Previous match">‹</button><div class="dots" id="dots"></div><button class="arrow" id="next" aria-label="Next match">›</button></div></div><div class="progress"><div class="bar" id="bar"></div></div>
 </div><script>
 const matches=__MATCHES__;let index=0,timer;const put=(id,value)=>document.getElementById(id).textContent=value;
-function show(n){index=(n+matches.length)%matches.length;const m=matches[index];put('stage',m.stage);put('date',m.date);put('venue',m.venue);put('team',m.team);put('opponent',m.opponent);put('scores',m.scorecard);put('result',m.result);put('pom',m.player&&m.player!=='nan'?'Player of the match · '+m.player:'');put('count',String(index+1).padStart(2,'0')+' / '+String(matches.length).padStart(2,'0'));const dots=document.getElementById('dots');dots.replaceChildren();matches.forEach((_,i)=>{const d=document.createElement('button');d.className='dot'+(i===index?' active':'');d.setAttribute('aria-label','Show match '+(i+1));d.onclick=()=>show(i);dots.appendChild(d)});const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));clearTimeout(timer);timer=setTimeout(()=>show(index+1),5000)}
+function show(n){index=(n+matches.length)%matches.length;const m=matches[index];put('stage',m.stage);put('date',m.date);put('venue',m.venue);put('team',m.team);put('opponent',m.opponent);put('scores',m.scorecard);put('result',m.result);put('pom',m.player&&m.player!=='nan'?'Player of the match · '+m.player:'');put('count',String(index+1).padStart(2,'0')+' / '+String(matches.length).padStart(2,'0'));const card=document.querySelector('.card');card.classList.remove('enter');void card.offsetWidth;card.classList.add('enter');const dots=document.getElementById('dots');dots.replaceChildren();matches.forEach((_,i)=>{const d=document.createElement('button');d.className='dot'+(i===index?' active':'');d.setAttribute('aria-label','Show match '+(i+1));d.onclick=()=>show(i);dots.appendChild(d)});const bar=document.getElementById('bar');bar.style.transition='none';bar.style.width='0';requestAnimationFrame(()=>requestAnimationFrame(()=>{bar.style.transition='width 5s linear';bar.style.width='100%'}));clearTimeout(timer);timer=setTimeout(()=>show(index+1),5000)}
 document.getElementById('prev').onclick=()=>show(index-1);document.getElementById('next').onclick=()=>show(index+1);show(0);
 </script></body></html>""".replace("__MATCHES__", recent_payload)
-            components.html(recent_html, height=316, scrolling=False)
+            components.html(recent_html, height=336, scrolling=False)
     if not filtered_innings.empty:
         st.caption(f"Average innings run rate in this view: {avg_rr:.2f}")
 
@@ -564,19 +570,22 @@ elif section == "Ask the analyst":
                     error_status = str(getattr(error, "status", "")).upper()
                     error_code = str(getattr(error, "code", "")).upper()
                     error_detail = str(error).casefold()
+                    retryable_error = True
                     if error_status == "DEADLINE_EXCEEDED" or error_code == "504" or "timeout" in type(error).__name__.casefold():
                         st.error("Gemini timed out. Try again shortly. The question was not saved as an answer.")
                     elif error_code in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"} or error_status in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
                         daily_quota = any(marker in error_detail for marker in ("per_day", "per day", "per-day", "free_tier", "free tier", "requests per day"))
                         if daily_quota:
-                            st.error("Gemini's daily or free-tier quota appears exhausted. Wait for the quota reset or review billing and limits for the Google AI project used by GEMINI_API_KEY. The answer was not generated or saved.")
+                            st.error("Gemini rejected this request because the configured Google AI project has exhausted its daily/free-tier quota. No answer was generated or saved. Wait for that quota to reset, or enable billing / use an API key from a project with available Gemini quota.")
+                            st.link_button("Check Gemini usage and limits", "https://aistudio.google.com/rate-limit")
+                            retryable_error = False
                         else:
                             st.error("Gemini rate-limited this request (HTTP 429). Wait about a minute and retry. If it keeps happening, check that API key project's requests-per-minute and token quotas in Google AI Studio. The answer was not generated or saved.")
                     elif error_status == "UNAVAILABLE" or error_code in {"500", "502", "503"}:
                         st.error("Gemini is temporarily unavailable (service error). The database retrieval succeeded, but Gemini could not generate the answer. Retry shortly.")
                     else:
                         st.error(f"Gemini could not answer ({type(error).__name__}). Check the API key, model setting, or connection and try again.")
-                    if st.button("Retry this question with Gemini", key=f"retry_gemini_{selected_chat}"):
+                    if retryable_error and st.button("Retry this question with Gemini", key=f"retry_gemini_{selected_chat}"):
                         st.session_state["analyst_suggested_prompt"] = prompt
                         st.rerun()
                 else:
