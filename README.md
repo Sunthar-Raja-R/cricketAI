@@ -39,13 +39,25 @@ Use `--dry-run` to download and validate without replacing saved API tables. The
 
 ## Database and retrieval
 
-The database contains matches, innings, deliveries, the `batters` and `bowlers` aggregates, match batting/bowling, fielding, player portrait paths, source metadata, chat history, and cached vector embeddings. The dashboard labels the `batters` table as **Batting Index**. Set `DATABASE_PATH` to use a different SQLite file. Existing databases migrate their `batting_index` or legacy `players` table to `batters` automatically. Existing portrait image blobs are migrated to files under `data/player_portraits/` when the app opens the database.
+The database contains matches, innings, deliveries, the `batters` and `bowlers` aggregates, match batting/bowling, fielding, player portrait paths, source metadata, chat history, and cached vector embeddings. `rag_embeddings` stores the full vectors in a compact binary cache; `rag_embedding_proof` provides readable source text and a 12-value vector sample for inspection in SQLite tools such as SQLPro. Every analyst question uses a Gemini query embedding and vector search over the embedded corpus. The proof table is populated on the first query for a corpus/model pair and reused thereafter. Exact team, player, and ranking selectors narrow or order the vector-retrieved candidates for precision; they do not bypass embeddings. The dashboard labels the `batters` table as **Batting Index**. Set `DATABASE_PATH` to use a different SQLite file. Existing databases migrate their `batting_index` or legacy `players` table to `batters` automatically. Existing portrait image blobs are migrated to files under `data/player_portraits/` when the app opens the database.
+
+To inspect the embedding evidence in SQLPro, open `data/boundary.sqlite3` and run:
+
+```sql
+SELECT model, fingerprint, document_index, source, document_preview,
+       dimensions, vector_norm, vector_preview_json, created_at
+FROM rag_embedding_proof
+ORDER BY document_index
+LIMIT 20;
+```
+
+`document_preview` shows the database-derived text that was embedded; `vector_preview_json` shows the first 12 numeric values, and `dimensions` gives the full vector length. The fingerprint identifies the embedded corpus version and the model column identifies the embedding model. This is an inspectable sample, not the entire vector; the complete matrix remains in `rag_embeddings.vectors` as a BLOB.
 
 IPL team codes (CSK, DC, GT, KKR, LSG, MI, PBKS, RR, RCB, and SRH) are mapped to canonical team names in `cricket_assistant/team_names.py`. Gemini retrieval accepts these codes, while compact dashboard tables and match cards display the codes; selection controls retain the full name for clarity. This is application-level reference data and does not require a database migration.
 
 Team colors come from the same module and appear on team badges and table labels. To add team logos, place `CSK.png`, `DC.png`, `GT.png`, `KKR.png`, `LSG.png`, `MI.png`, `PBKS.png`, `RR.png`, `RCB.png`, or `SRH.png` in `assets/team_logos/`. PNG, JPEG, WebP, and GIF files are supported; the app shows a palette-colored code badge if a logo is absent. See [assets/team_logos/README.md](assets/team_logos/README.md) for the full mapping.
 
-The dashboard and analyst read SQLite; after an API sync, all dashboard aggregates are rebuilt from the API source tables. For each analyst question, Boundary retrieves evidence from those database tables and sends it to Gemini for answer generation. Broad questions use `GEMINI_EMBEDDING_MODEL` (default `gemini-embedding-001`) for vector retrieval, combined with keyword ranking; exact team rosters, per-team batting leaders, player-stat questions, team standings, low-scoring matches, comparisons, and scoped match questions use database filters or rankings to retrieve the right records. If an embedding API request fails, local keyword retrieval can still provide database evidence to Gemini. Conversation history resolves follow-up references only; it is not factual evidence. Embeddings are cached in SQLite by corpus fingerprint and model. `GEMINI_MODEL` selects the generation model; `GEMINI_TIMEOUT_MS` sets its request timeout.
+The dashboard and analyst read SQLite; after an API sync, all dashboard aggregates are rebuilt from the API source tables. For each analyst question, Boundary embeds the query, retrieves database-derived documents through vector similarity combined with keyword ranking and exact scope filters, then sends that evidence to Gemini for answer generation. This same embedding path applies to simple and advanced questions; if embedding retrieval fails, the analyst reports the error instead of silently switching to lexical-only retrieval. Conversation history resolves follow-up references only; it is not factual evidence. Corpus embeddings are cached in SQLite by fingerprint and model. `GEMINI_EMBEDDING_MODEL` selects the embedding model, `GEMINI_MODEL` selects the generation model, and `GEMINI_TIMEOUT_MS` sets the request timeout.
 
 If Gemini generation is rate-limited, no answer is saved; the analyst points to the project's usage and quota page. This dataset is source-derived, not a live feed; it contains no injury, pitch, or current-availability data.
 

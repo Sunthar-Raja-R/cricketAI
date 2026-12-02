@@ -6,7 +6,17 @@ import re
 import pandas as pd
 
 from cricket_assistant.rag_retriever import RagRetriever
-from cricket_assistant.team_names import TEAM_ABBREVIATIONS
+
+
+class GeminiStageError(RuntimeError):
+    """Preserve the failing Gemini stage and API status for the UI."""
+
+    def __init__(self, stage: str, cause: Exception) -> None:
+        self.stage = stage
+        self.cause = cause
+        self.status = getattr(cause, "status", "")
+        self.code = getattr(cause, "code", "")
+        super().__init__(f"{stage} failed: {cause}")
 
 
 def _recent_turns(history: pd.DataFrame | None) -> str:
@@ -94,109 +104,40 @@ def _context_prompt(
     }
     sources.update(_api_evidence_tables(api_tables))
     retriever = RagRetriever(sources)
-    player_group = retriever._player_group(question)
-    team_name = retriever._team_name(question)
-    matchup_teams = retriever._team_names(question)
-    is_matchup_query = len(matchup_teams) >= 2 and bool(re.search(r"\b(vs?\.?|versus|against|between|match(?:es)?|played|compare|comparison|performance|performances|head[ -]to[ -]head)\b", question, re.I))
-    is_team_player_query = bool(team_name and player_group in {"all", "batters", "bowlers"})
-    is_roster_query = bool(player_group == "all" and team_name)
-    is_direct_stat_question = bool(re.search(
+    explicit_scope = bool(
+        retriever._team_names(question)
+        or retriever._player_names(question)
+        or retriever._playoff_stage(question)
+        or re.search(r"\b\d{4}-\d{2}-\d{2}\b|\bmatch[_\s-]*id\s*[:#=]?\s*\d+\b", question, re.I)
+    )
+    self_contained_question = explicit_scope or bool(re.search(
         r"\b(highest|top|leading|most|lowest|least|smallest|minimum|maximum|wins?|losses?|standings|scoring match|each team)\b",
         question,
         re.I,
     ))
-    # Old assistant answers can incorrectly claim that roster data is missing.
-    # Do not let that stale claim compete with the current database evidence.
-    recent = "No previous conversation." if is_roster_query or is_direct_stat_question else _recent_turns(history)
-    explicit_player = retriever._player_name(question)
-    explicit_stage = retriever._playoff_stage(question)
-    # Prior turns resolve vague follow-ups only. When the current message names
-    # a player or asks for a team roster, they cannot override its exact filters.
-    if is_team_player_query or team_name or is_matchup_query or explicit_player or explicit_stage or is_direct_stat_question:
-        recent = "No previous conversation."
-    reference = question if is_team_player_query or team_name or is_matchup_query or explicit_player or explicit_stage or is_direct_stat_question else f"{recent}\n{question}"
-    if re.search(r"\b\d{4}-\d{2}-\d{2}\b|\bmatch[_\s-]*id\s*[:#=]?\s*\d+\b", question, re.I):
-        reference = question
-    is_ball_by_ball = bool(re.search(r"ball[ -]?by[ -]?ball", question, re.I))
-    is_exact_player_query = retriever._player_name(reference) is not None
-    is_exact_stage_query = retriever._playoff_stage(reference) is not None
-    is_exact_team_query = retriever._team_name(reference) is not None
-    structured_query = bool(
-        is_exact_team_query or is_matchup_query or is_exact_player_query or is_exact_stage_query
-        or re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful)\b", reference, re.I)
-        or re.search(r"\b(over|innings?|match[_\s-]*id|\d{4}-\d{2}-\d{2})\b", reference, re.I)
-    )
-    try:
-        evidence = retriever.context(
-            reference,
-            per_source=6,
-            delivery_limit=60 if is_ball_by_ball or re.search(r"\bover\b", reference, re.I) else 15,
-            # Structured selectors avoid an unnecessary embedding API request;
-            # Gemini still writes the final answer from these database records.
-            embedding_client=None if structured_query else embedding_client,
-            embedding_model=embedding_model,
-        )
-    except Exception as error:
-        # Embedding quota may be exhausted separately from generation quota. Keep
-        # the retrieval path available with lexical ranking, then still ask Gemini.
-        embedding_error = str(error).casefold()
-        error_status = str(getattr(error, "status", "")).upper()
-        error_code = str(getattr(error, "code", "")).upper()
-        service_failure = (
-            error_status in {"429", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED"}
-            or error_code in {"429", "RESOURCE_EXHAUSTED", "500", "502", "503", "504"}
-            or any(marker in embedding_error for marker in ("quota", "resource_exhausted", "429", "503", "504", "timed out", "timeout", "connection"))
-        )
-        if not service_failure:
-            raise
-        evidence = retriever.context(reference, per_source=6, delivery_limit=60, embedding_client=None)
-    roster_team = retriever._roster_team(reference) if is_roster_query else None
-    roster_rows = []
-    if roster_team:
-        roster_rows = [
-            document for document in retriever.retrieve(reference)
-            if document.source == "api_roster"
-            and str(document.row.get("team", "")).casefold() == roster_team.casefold()
-        ]
-    roster_evidence = "\n".join(document.text for document in roster_rows)
-    roster_names = sorted({str(document.row.get("player", "")).strip() for document in roster_rows if str(document.row.get("player", "")).strip()})
-    roster_name_evidence = ", ".join(roster_names)
-    team_code_guide = "; ".join(
-        f"{code} = {team}" for team, code in TEAM_ABBREVIATIONS.items()
-    )
-    roster_instruction = (
-        "For a team player question, interpret it as players with recorded appearances in IPL 2026. "
-        "The word players includes batting records from the batters table and bowling records from the bowlers table. "
-        "The database participant list below is authoritative. List every name in it, do not ask for clarification, "
-        "and do not claim player records are missing. This is the season participant list, not a claim about the official contracted squad."
-        if roster_team and roster_evidence else
-        "For a roster question, answer only if the retrieved evidence contains player rows; state the data source does not contain them if none are retrieved."
-        if is_roster_query else
-        f"For a {player_group[:-1] if player_group in {'batters', 'bowlers'} else 'player'} query about {team_name}, use only matching rows for that team from the corresponding database table. Present the requested statistics clearly; do not ask for clarification when matching rows are present."
-        if is_team_player_query else
-        f"This is a head-to-head question about {matchup_teams[0]} and {matchup_teams[1]}. Use the exact matching shared match IDs in the match, innings, batting, and bowling evidence; summarize dates, venues, results, and innings when available. If no shared match IDs were retrieved, say so plainly. Do not substitute either team's unrelated matches." if is_matchup_query else ""
+    # History resolves short follow-ups, but should not override a new scoped question.
+    recent = "No previous conversation." if self_contained_question else _recent_turns(history)
+    reference = question if self_contained_question else f"{recent}\n{question}"
+    detailed_delivery_query = bool(re.search(r"\b(over|innings?|ball[ -]?by[ -]?ball)\b", question, re.I))
+    evidence = retriever.context(
+        reference,
+        per_source=6,
+        delivery_limit=60 if detailed_delivery_query else 15,
+        embedding_client=embedding_client,
+        embedding_model=embedding_model,
     )
     return f"""You are Boundary, an IPL 2026 cricket analyst using retrieval-augmented generation.
-Answer only from the retrieved database evidence below. Use recent conversation solely to resolve follow-up references, never as factual evidence. Never answer from model memory or invent missing facts. If evidence does not support an answer, say so and ask one concise clarification when it would help.
+Answer from the retrieved database evidence below. Use recent conversation only to resolve follow-up references, never as factual evidence. Do not use model memory or invent missing facts. If evidence is insufficient, say what is missing plainly.
 
-Interpret a request for players to include both batters and bowlers. Use batting records from the batters table and bowling records from the bowlers table; a player need not have batting statistics to be included in a team's player list.
+Interpret team player lists as IPL 2026 participants, including both batting records and bowling records. Use the matching participant rows in the evidence and list all returned names when asked for all players. Do not describe participants as the official contracted squad unless the evidence says so.
 
-Recognize these IPL team abbreviations in questions and resolve them to the full canonical team names used in the database: {team_code_guide}. Treat an abbreviation such as CSK or RCB as an exact team reference, including in comparisons and follow-up questions.
-
-Use exact values from evidence. Cite the match date, teams, innings, or match_id when available. The team_stats table contains season wins and losses; use those fields when asked for a team's record and do not claim they are missing if they appear in evidence. Distinguish batter runs from team runs, batter balls faced from legal balls, and bowler-credited wickets from other dismissals. When asked for the highest scorer in each team, use the supplied per-team top-scoring batter rows and report each team. When asked for the lowest-scoring match, define the comparison as combined runs across its innings unless the question specifically asks for an innings or team total; report both innings scores and match date. For other leaderboards, identify the metric and season or match scope. For player or team comparisons, compare like measures over the same scope and state dates or sample sizes when available. For questions asking which team performed worst, state the evidence and criterion (such as fewest wins, points, or lowest net run rate) instead of making an unsupported broad claim. For strategic suggestions, separate measured evidence from conditional judgment, note that pitch, toss, injuries, and live form are not supplied, and never promise a result. The source data is historical Cricsheet season data, not a live feed.
-{roster_instruction}
+Use exact values and cite dates, teams, innings, or match IDs when present. Distinguish individual batter runs from team totals and bowler wickets from other dismissals. For season wins and losses, use team_stats. For lowest-scoring matches, compare combined innings runs unless asked for one innings or team, and include the date and scores. For rankings, state the metric and scope; for comparisons, compare like measures over the same scope. If a question asks about a match between teams, use only their shared match records. For suggestions about how a team could improve, separate evidence from conditional advice and do not promise an outcome. The database is historical IPL 2026 data, not a live feed; pitch, toss, injury, and current availability information may be absent.
 
 RECENT CONVERSATION:
 {recent}
 
 RETRIEVED DATABASE EVIDENCE:
 {evidence}
-
-COMPLETE TEAM PARTICIPANT EVIDENCE:
-{roster_evidence or '(not applicable)'}
-
-AUTHORITATIVE UNIQUE PLAYER NAMES FOR THE REQUESTED TEAM:
-{roster_name_evidence or '(no matching participation rows)'}
 
 CURRENT QUESTION:
 {question}
@@ -241,14 +182,20 @@ def answer_question(
             ),
         ),
     )
-    prompt = _context_prompt(
-        question, matches, batters, bowlers if bowlers is not None else pd.DataFrame(), history,
-        innings, deliveries, fielding, teams, match_batting, match_bowling, metadata,
-        embedding_client=client,
-        embedding_model=embedding_model,
-        api_tables=api_tables,
-    )
-    response = client.models.generate_content(model=model, contents=prompt)
+    try:
+        prompt = _context_prompt(
+            question, matches, batters, bowlers if bowlers is not None else pd.DataFrame(), history,
+            innings, deliveries, fielding, teams, match_batting, match_bowling, metadata,
+            embedding_client=client,
+            embedding_model=embedding_model,
+            api_tables=api_tables,
+        )
+    except Exception as error:
+        raise GeminiStageError("Vector embedding and retrieval", error) from error
+    try:
+        response = client.models.generate_content(model=model, contents=prompt)
+    except Exception as error:
+        raise GeminiStageError("Answer generation", error) from error
     text = (response.text or "").strip()
     if not text:
         raise RuntimeError("Gemini returned an empty response. Please retry.")

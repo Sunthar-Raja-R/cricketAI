@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from cricket_assistant.data_store import load_cached_vectors, save_cached_vectors
+from cricket_assistant.data_store import load_cached_vectors, save_cached_vectors, save_embedding_proof
 from cricket_assistant.team_names import TEAM_ABBREVIATIONS, TEAM_ALIASES
 
 import numpy as np
@@ -227,8 +227,10 @@ class RagRetriever:
 
     def _cached_vectors(self, client: object, model: str) -> np.ndarray:
         fingerprint = self.fingerprint
+        proof_documents = [(document.source, document.text) for document in self.documents]
         cached = load_cached_vectors(model, fingerprint)
         if cached is not None and len(cached) == len(self.documents):
+            save_embedding_proof(model, fingerprint, cached, proof_documents)
             return cached
 
         vectors: list[list[float]] = []
@@ -241,6 +243,7 @@ class RagRetriever:
             vectors.extend(embedding.values or [] for embedding in embeddings)
         matrix = np.asarray(vectors, dtype=np.float32)
         save_cached_vectors(model, fingerprint, matrix)
+        save_embedding_proof(model, fingerprint, matrix, proof_documents)
         return matrix
 
     def retrieve(self, query: str, *, per_source: int = 8, delivery_limit: int = 60,
@@ -432,7 +435,10 @@ class RagRetriever:
         structured = structured_detail or bool(team_name or player_name or playoff_stage or len(team_names) >= 2) or bool(
             re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful)\b", query, re.I)
         )
-        if embedding_client is not None and not structured:
+        # Every production analyst question is embedded and compared with the
+        # corpus vectors. Structured selectors above only constrain/rank the
+        # candidate set; they never bypass vector retrieval.
+        if embedding_client is not None:
             response = embedding_client.models.embed_content(model=embedding_model, contents=query)
             embeddings = response.embeddings or []
             if not embeddings or not embeddings[0].values:

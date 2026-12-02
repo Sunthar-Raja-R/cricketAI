@@ -615,24 +615,26 @@ elif section == "Ask the analyst":
                         api_tables=api_tables,
                     )
                 except Exception as error:
-                    error_status = str(getattr(error, "status", "")).upper()
-                    error_code = str(getattr(error, "code", "")).upper()
-                    error_detail = str(error).casefold()
+                    api_error = getattr(error, "cause", error)
+                    error_stage = getattr(error, "stage", "Gemini request")
+                    error_status = str(getattr(api_error, "status", getattr(error, "status", ""))).upper()
+                    error_code = str(getattr(api_error, "code", getattr(error, "code", ""))).upper()
+                    error_detail = str(api_error).casefold()
                     retryable_error = True
-                    if error_status == "DEADLINE_EXCEEDED" or error_code == "504" or "timeout" in type(error).__name__.casefold():
-                        st.error("Gemini timed out. Try again shortly. The question was not saved as an answer.")
+                    if error_status == "DEADLINE_EXCEEDED" or error_code == "504" or "timeout" in type(api_error).__name__.casefold():
+                        st.error(f"Gemini {error_stage.lower()} timed out. Try again shortly. The question was not saved as an answer.")
                     elif error_code in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"} or error_status in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
                         daily_quota = any(marker in error_detail for marker in ("per_day", "per day", "per-day", "free_tier", "free tier", "requests per day"))
                         if daily_quota:
-                            st.error("Gemini rejected this request because the configured Google AI project has exhausted its daily/free-tier quota. No answer was generated or saved. Wait for that quota to reset, or enable billing / use an API key from a project with available Gemini quota.")
+                            st.error(f"Gemini {error_stage.lower()} was rejected because the configured Google AI project has exhausted its daily/free-tier quota. No answer was generated or saved. Wait for that quota to reset, or enable billing / use an API key from a project with available Gemini quota.")
                             st.link_button("Check Gemini usage and limits", "https://aistudio.google.com/rate-limit")
                             retryable_error = False
                         else:
-                            st.error("Gemini rate-limited this request (HTTP 429). Wait about a minute and retry. If it keeps happening, check that API key project's requests-per-minute and token quotas in Google AI Studio. The answer was not generated or saved.")
+                            st.error(f"Gemini {error_stage.lower()} was rate-limited (HTTP 429). Wait about a minute and retry. If it keeps happening, check that API key project's requests-per-minute and token quotas in Google AI Studio. The answer was not generated or saved.")
                     elif error_status == "UNAVAILABLE" or error_code in {"500", "502", "503"}:
-                        st.error("Gemini is temporarily unavailable (service error). The database retrieval succeeded, but Gemini could not generate the answer. Retry shortly.")
+                        st.error(f"Gemini {error_stage.lower()} is temporarily unavailable. Retry shortly; no answer was saved.")
                     else:
-                        st.error(f"Gemini could not answer ({type(error).__name__}). Check the API key, model setting, or connection and try again.")
+                        st.error(f"Gemini {error_stage.lower()} failed ({type(api_error).__name__}). Check the API key, model setting, or connection and try again.")
                     if retryable_error and st.button("Retry this question with Gemini", key=f"retry_gemini_{selected_chat}"):
                         st.session_state["analyst_suggested_prompt"] = prompt
                         st.rerun()

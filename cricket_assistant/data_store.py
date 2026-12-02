@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import re
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -61,6 +62,12 @@ def initialize_database() -> None:
                 (legacy_bounds[0], legacy_bounds[1]),
             )
         conn.execute("CREATE TABLE IF NOT EXISTS rag_embeddings (model TEXT NOT NULL, fingerprint TEXT NOT NULL, vectors BLOB NOT NULL, dimensions INTEGER NOT NULL, PRIMARY KEY(model, fingerprint))")
+        conn.execute("""CREATE TABLE IF NOT EXISTS rag_embedding_proof (
+            model TEXT NOT NULL, fingerprint TEXT NOT NULL, document_index INTEGER NOT NULL,
+            source TEXT NOT NULL, document_preview TEXT NOT NULL, dimensions INTEGER NOT NULL,
+            vector_preview_json TEXT NOT NULL, vector_norm REAL NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY(model, fingerprint, document_index)
+        )""")
         conn.execute("CREATE TABLE IF NOT EXISTS player_portraits (player TEXT PRIMARY KEY, team TEXT NOT NULL, image_path TEXT NOT NULL)")
         portrait_columns = {row[1] for row in conn.execute('PRAGMA table_info("player_portraits")')}
         if "image_path" not in portrait_columns:
@@ -280,6 +287,34 @@ def save_cached_vectors(model: str, fingerprint: str, vectors) -> None:
     with _connect() as conn:
         conn.execute("INSERT OR REPLACE INTO rag_embeddings VALUES (?, ?, ?, ?)", (model, fingerprint, matrix.tobytes(), matrix.shape[1]))
 
+def save_embedding_proof(model: str, fingerprint: str, vectors, documents) -> None:
+    """Save readable source and vector samples alongside the compact vector cache."""
+    initialize_database()
+    import numpy as np
+    matrix = np.asarray(vectors, dtype=np.float32)
+    if matrix.ndim != 2 or len(matrix) != len(documents):
+        raise ValueError("Embedding matrix and source document counts do not match.")
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows = []
+    for index, (source, text) in enumerate(documents):
+        vector = matrix[index]
+        rows.append((
+            model, fingerprint, index, str(source), str(text)[:500], int(matrix.shape[1]),
+            json.dumps(vector[:12].astype(float).tolist()), float(np.linalg.norm(vector)), now,
+        ))
+    with _connect() as conn:
+        existing_count = conn.execute(
+            "SELECT COUNT(*) FROM rag_embedding_proof WHERE model=? AND fingerprint=?",
+            (model, fingerprint),
+        ).fetchone()[0]
+        if existing_count == len(rows):
+            return
+        conn.execute("DELETE FROM rag_embedding_proof WHERE model=? AND fingerprint=?", (model, fingerprint))
+        conn.executemany(
+            "INSERT INTO rag_embedding_proof (model,fingerprint,document_index,source,document_preview,dimensions,vector_preview_json,vector_norm,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
 def replace_api_dataset(
     tables: dict[str, pd.DataFrame],
     source_metadata: dict[str, object],
@@ -304,6 +339,7 @@ def replace_api_dataset(
             if rows:
                 pd.DataFrame(rows).reindex(columns=columns).to_sql(table, conn, if_exists="append", index=False)
         conn.execute("DELETE FROM rag_embeddings")
+        conn.execute("DELETE FROM rag_embedding_proof")
 
 def load_api_tables() -> dict[str, pd.DataFrame]:
     initialize_database()
