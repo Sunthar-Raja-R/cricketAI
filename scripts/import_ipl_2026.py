@@ -86,7 +86,7 @@ def build_tables(matches: list[tuple[str, dict[str, Any]]]) -> dict[str, list[di
             dates = playoff_info.get("dates", [])
             playoff_candidates.append((str(dates[0]) if dates else "", str(playoff_id)))
     playoff_candidates.sort()
-    playoff_names = ["Semifinal 1", "Eliminator", "Semifinal 2", "Final"]
+    playoff_names = ["Playoffs - Semifinal 1", "Playoffs - Eliminator", "Playoffs - Semifinal 2", "Playoffs - Final"]
     playoff_stage_by_id = (
         {match_id: stage for (_, match_id), stage in zip(playoff_candidates, playoff_names)}
         if len(playoff_candidates) == len(playoff_names) else {}

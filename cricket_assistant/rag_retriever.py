@@ -18,10 +18,15 @@ import pandas as pd
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 COMMON_TEAM_WORDS = {"royal", "super", "kings", "knight", "riders", "capitals", "titans", "indians", "giants", "royals", "sunrisers", "challengers"}
+MAX_VECTOR_CANDIDATES = 80  # Bound first-use embedding calls under the observed Gemini 100/min limit.
 
 
 def _tokens(value: object) -> list[str]:
     return TOKEN_RE.findall(str(value).casefold())
+
+
+def _normalized_stage(value: object) -> str:
+    return re.sub(r"^playoffs\s*[-:]\s*", "", str(value), flags=re.I).strip().casefold()
 
 
 @dataclass(frozen=True)
@@ -35,8 +40,8 @@ class _Document:
 class RagRetriever:
     """Embedding-based retriever over all supplied CSV tables.
 
-    Gemini embeddings are cached by corpus fingerprint. Exact metadata filters
-    are applied before cosine-similarity ranking for precise cricket queries.
+    Gemini embeddings are cached by candidate-set fingerprint. Exact metadata
+    filters and lexical relevance bound the candidate set before vector ranking.
     """
 
     def __init__(self, tables: dict[str, pd.DataFrame | None]) -> None:
@@ -225,17 +230,23 @@ class RagRetriever:
         stages = ("Semifinal 1", "Eliminator", "Semifinal 2", "Final")
         return next((stage for stage in stages if re.search(rf"\b{re.escape(stage)}\b", query, re.I)), None)
 
-    def _cached_vectors(self, client: object, model: str) -> np.ndarray:
-        fingerprint = self.fingerprint
-        proof_documents = [(document.source, document.text) for document in self.documents]
+    def _cached_vectors(self, client: object, model: str, documents: list[_Document]) -> np.ndarray:
+        digest = hashlib.sha256()
+        for document in documents:
+            digest.update(document.source.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(document.text.encode("utf-8"))
+            digest.update(b"\0")
+        fingerprint = digest.hexdigest()
+        proof_documents = [(document.source, document.text) for document in documents]
         cached = load_cached_vectors(model, fingerprint)
-        if cached is not None and len(cached) == len(self.documents):
+        if cached is not None and len(cached) == len(documents):
             save_embedding_proof(model, fingerprint, cached, proof_documents)
             return cached
 
         vectors: list[list[float]] = []
-        for start in range(0, len(self.documents), 64):
-            batch = [document.text for document in self.documents[start:start + 64]]
+        for start in range(0, len(documents), 64):
+            batch = [document.text for document in documents[start:start + 64]]
             response = client.models.embed_content(model=model, contents=batch)
             embeddings = response.embeddings or []
             if len(embeddings) != len(batch):
@@ -338,7 +349,7 @@ class RagRetriever:
         elif re.search(r"\b(highest|most|top|leading|leader|maximum)\b", query, re.I) and not (len(team_names) >= 2 and comparison_query or len(player_names) >= 2):
             if re.search(r"\b(wickets?|bowling|bowler)\b", query, re.I):
                 rank_source, rank_column = "bowlers", "wickets"
-            elif re.search(r"\bteams?\b", query, re.I):
+            elif not team_name and re.search(r"\bteams?\b", query, re.I):
                 rank_source = "team_stats"
                 rank_column = "runs_scored" if re.search(r"\bruns?\b", query, re.I) else "points" if re.search(r"\bpoints?\b", query, re.I) else "wins" if re.search(r"\bwins?\b", query, re.I) else "net_run_rate"
             elif re.search(r"\b(points?|wins?|net run rate|standings)\b", query, re.I):
@@ -422,13 +433,13 @@ class RagRetriever:
                 str(document.row.get("match_id", ""))
                 for document in self.documents
                 if document.source == "matches"
-                and str(document.row.get("stage", "")).casefold() == playoff_stage.casefold()
+                and _normalized_stage(document.row.get("stage", "")) == playoff_stage.casefold()
             }
             related_sources = {"matches", "innings", "match_batting", "match_bowling", "api_match_info"}
             candidate_indexes = {
                 index for index, document in enumerate(self.documents)
                 if document.source in related_sources
-                and (document.source == "matches" and str(document.row.get("stage", "")).casefold() == playoff_stage.casefold()
+                and (document.source == "matches" and _normalized_stage(document.row.get("stage", "")) == playoff_stage.casefold()
                      or str(document.row.get("match_id", "")) in match_ids)
             }
 
@@ -436,20 +447,49 @@ class RagRetriever:
             re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful)\b", query, re.I)
         )
         # Every production analyst question is embedded and compared with the
-        # corpus vectors. Structured selectors above only constrain/rank the
-        # candidate set; they never bypass vector retrieval.
+        # relevant candidate vectors. Structured selectors narrow the corpus
+        # first; they never bypass the query embedding or vector ranking.
         if embedding_client is not None:
             response = embedding_client.models.embed_content(model=embedding_model, contents=query)
             embeddings = response.embeddings or []
             if not embeddings or not embeddings[0].values:
                 raise RuntimeError("Gemini returned an empty query embedding.")
             query_vector = np.asarray(embeddings[0].values, dtype=np.float32)
-            matrix = self._cached_vectors(embedding_client, embedding_model)
+            if not candidate_indexes:
+                return []
+
+            vector_indexes = list(candidate_indexes)
+            if len(vector_indexes) > MAX_VECTOR_CANDIDATES:
+                if ranked_indexes is not None:
+                    ranked_candidates = [index for index in ranked_indexes if index in candidate_indexes]
+                    vector_indexes = ranked_candidates[:MAX_VECTOR_CANDIDATES]
+                else:
+                    def lexical_score(index: int) -> float:
+                        counts = Counter(self.documents[index].tokens)
+                        return sum(
+                            (math.log((1 + self.document_count) / (1 + self.document_frequency[token])) + 1)
+                            * (1 + math.log(counts[token])) * query_count
+                            for token, query_count in query_tokens.items() if counts[token]
+                        )
+
+                    vector_indexes = sorted(
+                        vector_indexes, key=lambda index: (-lexical_score(index), index)
+                    )[:MAX_VECTOR_CANDIDATES]
+                candidate_indexes = set(vector_indexes)
+            elif ranked_indexes is not None:
+                ranked_candidates = [index for index in ranked_indexes if index in candidate_indexes]
+                vector_indexes = ranked_candidates or sorted(candidate_indexes)
+            else:
+                vector_indexes.sort()
+
+            candidate_documents = [self.documents[index] for index in vector_indexes]
+            matrix = self._cached_vectors(embedding_client, embedding_model, candidate_documents)
             norms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(query_vector)
             similarities = (matrix @ query_vector) / np.where(norms == 0, 1, norms)
+            vector_positions = {index: position for position, index in enumerate(vector_indexes)}
             semantic_order = {
                 index: rank for rank, index in enumerate(
-                    sorted(candidate_indexes, key=lambda index: float(similarities[index]), reverse=True), start=1
+                    sorted(vector_indexes, key=lambda index: (-float(similarities[vector_positions[index]]), index)), start=1
                 )
             }
             lexical_scores: list[tuple[int, float]] = []

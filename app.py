@@ -348,7 +348,10 @@ document.getElementById('prev').onclick=()=>show(index-1);document.getElementByI
     if selected_team != "All teams":
         filtered = filtered[(filtered["team"] == selected_team) | (filtered["opponent"] == selected_team)]
     if selected_stage != "All stages":
-        filtered = filtered[filtered["stage"] == selected_stage]
+        if selected_stage == "Playoffs":
+            filtered = filtered[filtered["stage"].astype(str).str.startswith("Playoffs")]
+        else:
+            filtered = filtered[filtered["stage"] == selected_stage]
 
     selected_match_ids = set(filtered["match_id"].astype(str)) if "match_id" in filtered else set()
     filtered_innings = innings[innings["match_id"].astype(str).isin(selected_match_ids)]
