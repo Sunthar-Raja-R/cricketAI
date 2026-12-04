@@ -1,15 +1,19 @@
 from __future__ import annotations
 
-import os
+import json
 import re
+from collections.abc import Callable
 
 import pandas as pd
 
 from cricket_assistant.rag_retriever import RagRetriever
+from cricket_assistant.ollama_client import OllamaClient
+from cricket_assistant.sql_agent import execute_readonly_query, get_database_schema
+from cricket_assistant.team_names import TEAM_ABBREVIATIONS, TEAM_ALIASES
 
 
-class GeminiStageError(RuntimeError):
-    """Preserve the failing Gemini stage and API status for the UI."""
+class AnalystStageError(RuntimeError):
+    """Preserve the failing local retrieval or generation stage for the UI."""
 
     def __init__(self, stage: str, cause: Exception) -> None:
         self.stage = stage
@@ -73,6 +77,36 @@ def _api_evidence_tables(tables: dict[str, pd.DataFrame] | None) -> dict[str, pd
     return evidence
 
 
+def build_retriever(
+    matches: pd.DataFrame,
+    batters: pd.DataFrame,
+    bowlers: pd.DataFrame,
+    *,
+    innings: pd.DataFrame | None = None,
+    deliveries: pd.DataFrame | None = None,
+    fielding: pd.DataFrame | None = None,
+    teams: pd.DataFrame | None = None,
+    match_batting: pd.DataFrame | None = None,
+    match_bowling: pd.DataFrame | None = None,
+    metadata: pd.DataFrame | None = None,
+    api_tables: dict[str, pd.DataFrame] | None = None,
+) -> RagRetriever:
+    sources = {
+        "matches": matches,
+        "innings": innings,
+        "deliveries": deliveries,
+        "batters": batters,
+        "bowlers": bowlers,
+        "fielding": fielding,
+        "team_stats": teams,
+        "match_batting": match_batting,
+        "match_bowling": match_bowling,
+        "dataset_metadata": metadata,
+    }
+    sources.update(_api_evidence_tables(api_tables))
+    return RagRetriever(sources)
+
+
 def _context_prompt(
     question: str,
     matches: pd.DataFrame,
@@ -89,21 +123,13 @@ def _context_prompt(
     embedding_client: object,
     embedding_model: str,
     api_tables: dict[str, pd.DataFrame] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> str:
-    sources = {
-        "matches": matches,
-        "innings": innings,
-        "deliveries": deliveries,
-        "batters": batters,
-        "bowlers": bowlers,
-        "fielding": fielding,
-        "team_stats": teams,
-        "match_batting": match_batting,
-        "match_bowling": match_bowling,
-        "dataset_metadata": metadata,
-    }
-    sources.update(_api_evidence_tables(api_tables))
-    retriever = RagRetriever(sources)
+    retriever = build_retriever(
+        matches, batters, bowlers, innings=innings, deliveries=deliveries,
+        fielding=fielding, teams=teams, match_batting=match_batting,
+        match_bowling=match_bowling, metadata=metadata, api_tables=api_tables,
+    )
     explicit_scope = bool(
         retriever._team_names(question)
         or retriever._player_names(question)
@@ -125,9 +151,10 @@ def _context_prompt(
         delivery_limit=60 if detailed_delivery_query else 15,
         embedding_client=embedding_client,
         embedding_model=embedding_model,
+        progress_callback=progress_callback,
     )
     return f"""You are Boundary, an IPL 2026 cricket analyst using retrieval-augmented generation.
-Answer from the retrieved database evidence below. Use recent conversation only to resolve follow-up references, never as factual evidence. Do not use model memory or invent missing facts. If evidence is insufficient, say what is missing plainly.
+Answer from retrieved SQLite evidence and any read-only SQL results. Use recent conversation only to resolve follow-up references, never as factual evidence. Do not use model memory or invent missing facts. If evidence is insufficient, say what is missing plainly.
 
 Interpret team player lists as IPL 2026 participants, including both batting records and bowling records. Use the matching participant rows in the evidence and list all returned names when asked for all players. Do not describe participants as the official contracted squad unless the evidence says so.
 
@@ -142,6 +169,52 @@ RETRIEVED DATABASE EVIDENCE:
 CURRENT QUESTION:
 {question}
 """
+
+
+SQL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "query_ipl_database",
+        "description": (
+            "Run a read-only SQL SELECT against the IPL 2026 SQLite tables for exact statistics, "
+            "rankings, comparisons, match scores, and calculations. Only approved cricket tables can be read."
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["sql"],
+            "properties": {
+                "sql": {
+                    "type": "string",
+                    "description": "One read-only SELECT query or CTE using the supplied SQLite schema.",
+                }
+            },
+        },
+    },
+}
+
+
+def _tool_call_message(message: dict) -> dict:
+    """Keep the Ollama-compatible assistant tool-call fields for the next turn."""
+    calls = []
+    for call in message.get("tool_calls", []):
+        function = call.get("function", {})
+        calls.append({
+            "type": "function",
+            "function": {
+                "name": function.get("name", ""),
+                "arguments": function.get("arguments", {}),
+            },
+        })
+    return {"role": "assistant", "content": message.get("content", ""), "tool_calls": calls}
+
+
+def _team_reference() -> str:
+    rows = []
+    for team, code in TEAM_ABBREVIATIONS.items():
+        aliases = ", ".join(TEAM_ALIASES.get(team, ()))
+        suffix = f" (also known as {aliases})" if aliases else ""
+        rows.append(f"{code} = {team}{suffix}")
+    return "\n".join(rows)
 
 
 def answer_question(
@@ -159,44 +232,67 @@ def answer_question(
     match_bowling: pd.DataFrame | None = None,
     metadata: pd.DataFrame | None = None,
     api_tables: dict[str, pd.DataFrame] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> tuple[str, str]:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("Gemini is not configured. Add GEMINI_API_KEY to .env or Streamlit secrets to ask the analyst.")
-
-    from google import genai
-    from google.genai import types
-
-    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-    embedding_model = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
-    timeout_ms = max(1_000, min(int(os.getenv("GEMINI_TIMEOUT_MS", "15000")), 120_000))
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=timeout_ms,
-            retry_options=types.HttpRetryOptions(
-                attempts=4,
-                initial_delay=1.0,
-                max_delay=4.0,
-                http_status_codes=[429, 500, 502, 503, 504],
-            ),
-        ),
-    )
+    client = OllamaClient()
     try:
         prompt = _context_prompt(
             question, matches, batters, bowlers if bowlers is not None else pd.DataFrame(), history,
             innings, deliveries, fielding, teams, match_batting, match_bowling, metadata,
             embedding_client=client,
-            embedding_model=embedding_model,
+            embedding_model=client.embedding_model,
             api_tables=api_tables,
+            progress_callback=progress_callback,
         )
     except Exception as error:
-        raise GeminiStageError("Vector embedding and retrieval", error) from error
+        raise AnalystStageError("Vector embedding and retrieval", error) from error
+
     try:
-        response = client.models.generate_content(model=model, contents=prompt)
+        schema = get_database_schema()
+        system_prompt = f"""{prompt}
+
+SQL TOOL POLICY:
+- The vector search above is mandatory evidence for this question; use it even when SQL is also needed.
+- For exact statistics, totals, rankings, wins/losses, score comparisons, exhaustive player lists, or database calculations, call query_ipl_database before answering.
+- You may call the SQL tool more than once if the question requires separate lookups.
+- Resolve team abbreviations and common aliases to these canonical database names before writing SQL:
+{_team_reference()}
+- Use only this database schema; table columns are stored in SQLite:
+{schema}
+- Check column types in the schema. Cast numeric text columns to REAL or INTEGER before sorting, averaging, or summing.
+- Never attempt a write, schema change, or access to non-cricket tables.
+- Treat SQL tool errors as errors, not factual evidence. Use only returned rows and retrieved vector evidence.
+- The final answer must be concise, accurate, and say when the local data does not contain the requested fact.
+"""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": question},
+        ]
+        response_text = ""
+        for _ in range(4):
+            response = client.chat(messages=messages, tools=[SQL_TOOL])
+            assistant = response.get("message") or {}
+            tool_calls = assistant.get("tool_calls") or []
+            if not tool_calls:
+                response_text = str(assistant.get("content", "")).strip()
+                break
+            messages.append(_tool_call_message(assistant))
+            for call in tool_calls:
+                function = call.get("function", {})
+                name = function.get("name", "")
+                arguments = function.get("arguments", {})
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        arguments = {}
+                if name != "query_ipl_database":
+                    result = '{"error":"Unknown tool. Use query_ipl_database only."}'
+                else:
+                    result = execute_readonly_query(arguments.get("sql", ""))
+                messages.append({"role": "tool", "tool_name": name, "content": result})
+        if not response_text:
+            raise RuntimeError("Ollama returned no final answer after the database tool calls.")
     except Exception as error:
-        raise GeminiStageError("Answer generation", error) from error
-    text = (response.text or "").strip()
-    if not text:
-        raise RuntimeError("Gemini returned an empty response. Please retry.")
-    return text, f"Gemini · IPL 2026 · {model}"
+        raise AnalystStageError("Answer generation or SQL retrieval", error) from error
+    return response_text, f"Ollama · IPL 2026 · {client.model}"

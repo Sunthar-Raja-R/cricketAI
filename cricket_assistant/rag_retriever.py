@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Callable
 from difflib import SequenceMatcher
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -18,9 +19,6 @@ import pandas as pd
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 COMMON_TEAM_WORDS = {"royal", "super", "kings", "knight", "riders", "capitals", "titans", "indians", "giants", "royals", "sunrisers", "challengers"}
-MAX_VECTOR_CANDIDATES = 80  # Bound first-use embedding calls under the observed Gemini 100/min limit.
-
-
 def _tokens(value: object) -> list[str]:
     return TOKEN_RE.findall(str(value).casefold())
 
@@ -38,10 +36,10 @@ class _Document:
 
 
 class RagRetriever:
-    """Embedding-based retriever over all supplied CSV tables.
+    """Embedding-based retriever over all supplied SQLite evidence tables.
 
-    Gemini embeddings are cached by candidate-set fingerprint. Exact metadata
-    filters and lexical relevance bound the candidate set before vector ranking.
+    Local Ollama embeddings are cached by corpus fingerprint. Exact metadata
+    filters narrow which already-indexed documents can answer a question.
     """
 
     def __init__(self, tables: dict[str, pd.DataFrame | None]) -> None:
@@ -230,28 +228,31 @@ class RagRetriever:
         stages = ("Semifinal 1", "Eliminator", "Semifinal 2", "Final")
         return next((stage for stage in stages if re.search(rf"\b{re.escape(stage)}\b", query, re.I)), None)
 
-    def _cached_vectors(self, client: object, model: str, documents: list[_Document]) -> np.ndarray:
-        digest = hashlib.sha256()
-        for document in documents:
-            digest.update(document.source.encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(document.text.encode("utf-8"))
-            digest.update(b"\0")
-        fingerprint = digest.hexdigest()
-        proof_documents = [(document.source, document.text) for document in documents]
+    def _cached_vectors(
+        self,
+        client: object,
+        model: str,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> np.ndarray:
+        fingerprint = self.fingerprint
+        proof_documents = [(document.source, document.text) for document in self.documents]
         cached = load_cached_vectors(model, fingerprint)
-        if cached is not None and len(cached) == len(documents):
+        if cached is not None and len(cached) == len(self.documents):
             save_embedding_proof(model, fingerprint, cached, proof_documents)
+            if progress_callback:
+                progress_callback(len(self.documents), len(self.documents))
             return cached
 
         vectors: list[list[float]] = []
-        for start in range(0, len(documents), 64):
-            batch = [document.text for document in documents[start:start + 64]]
+        for start in range(0, len(self.documents), 64):
+            batch = [document.text for document in self.documents[start:start + 64]]
             response = client.models.embed_content(model=model, contents=batch)
             embeddings = response.embeddings or []
             if len(embeddings) != len(batch):
-                raise RuntimeError("Gemini returned an incomplete embedding batch.")
+                raise RuntimeError("Ollama returned an incomplete embedding batch.")
             vectors.extend(embedding.values or [] for embedding in embeddings)
+            if progress_callback:
+                progress_callback(min(start + len(batch), len(self.documents)), len(self.documents))
         matrix = np.asarray(vectors, dtype=np.float32)
         save_cached_vectors(model, fingerprint, matrix)
         save_embedding_proof(model, fingerprint, matrix, proof_documents)
@@ -259,7 +260,8 @@ class RagRetriever:
 
     def retrieve(self, query: str, *, per_source: int = 8, delivery_limit: int = 60,
                  embedding_client: object | None = None,
-                 embedding_model: str = "gemini-embedding-001") -> list[_Document]:
+                 embedding_model: str = "nomic-embed-text",
+                 progress_callback: Callable[[int, int], None] | None = None) -> list[_Document]:
         if not self.documents:
             return []
         query_tokens = Counter(_tokens(query))
@@ -446,50 +448,23 @@ class RagRetriever:
         structured = structured_detail or bool(team_name or player_name or playoff_stage or len(team_names) >= 2) or bool(
             re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful)\b", query, re.I)
         )
-        # Every production analyst question is embedded and compared with the
-        # relevant candidate vectors. Structured selectors narrow the corpus
-        # first; they never bypass the query embedding or vector ranking.
+        # Every production question is embedded and vector-ranked against the
+        # full SQLite-backed corpus; structured selectors only narrow results.
         if embedding_client is not None:
             response = embedding_client.models.embed_content(model=embedding_model, contents=query)
             embeddings = response.embeddings or []
             if not embeddings or not embeddings[0].values:
-                raise RuntimeError("Gemini returned an empty query embedding.")
+                raise RuntimeError("Ollama returned an empty query embedding.")
             query_vector = np.asarray(embeddings[0].values, dtype=np.float32)
             if not candidate_indexes:
                 return []
 
-            vector_indexes = list(candidate_indexes)
-            if len(vector_indexes) > MAX_VECTOR_CANDIDATES:
-                if ranked_indexes is not None:
-                    ranked_candidates = [index for index in ranked_indexes if index in candidate_indexes]
-                    vector_indexes = ranked_candidates[:MAX_VECTOR_CANDIDATES]
-                else:
-                    def lexical_score(index: int) -> float:
-                        counts = Counter(self.documents[index].tokens)
-                        return sum(
-                            (math.log((1 + self.document_count) / (1 + self.document_frequency[token])) + 1)
-                            * (1 + math.log(counts[token])) * query_count
-                            for token, query_count in query_tokens.items() if counts[token]
-                        )
-
-                    vector_indexes = sorted(
-                        vector_indexes, key=lambda index: (-lexical_score(index), index)
-                    )[:MAX_VECTOR_CANDIDATES]
-                candidate_indexes = set(vector_indexes)
-            elif ranked_indexes is not None:
-                ranked_candidates = [index for index in ranked_indexes if index in candidate_indexes]
-                vector_indexes = ranked_candidates or sorted(candidate_indexes)
-            else:
-                vector_indexes.sort()
-
-            candidate_documents = [self.documents[index] for index in vector_indexes]
-            matrix = self._cached_vectors(embedding_client, embedding_model, candidate_documents)
+            matrix = self._cached_vectors(embedding_client, embedding_model, progress_callback)
             norms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(query_vector)
             similarities = (matrix @ query_vector) / np.where(norms == 0, 1, norms)
-            vector_positions = {index: position for position, index in enumerate(vector_indexes)}
             semantic_order = {
                 index: rank for rank, index in enumerate(
-                    sorted(vector_indexes, key=lambda index: (-float(similarities[vector_positions[index]]), index)), start=1
+                    sorted(candidate_indexes, key=lambda index: (-float(similarities[index]), index)), start=1
                 )
             }
             lexical_scores: list[tuple[int, float]] = []
@@ -513,7 +488,7 @@ class RagRetriever:
                 for index in candidate_indexes
             ]
         else:
-            # Offline prompt inspection fallback; production calls pass Gemini.
+            # Offline prompt inspection fallback; production calls pass Ollama.
             scored: list[tuple[float, _Document]] = []
             for index in (ranked_indexes if ranked_indexes is not None else candidate_indexes):
                 document = self.documents[index]

@@ -64,8 +64,9 @@ st.set_page_config(
 )
 
 try:
-    if st.secrets.get("GEMINI_API_KEY"):
-        os.environ.setdefault("GEMINI_API_KEY", st.secrets["GEMINI_API_KEY"])
+    for local_setting in ("OLLAMA_BASE_URL", "OLLAMA_MODEL", "OLLAMA_EMBEDDING_MODEL", "OLLAMA_TIMEOUT_SECONDS"):
+        if st.secrets.get(local_setting):
+            os.environ.setdefault(local_setting, str(st.secrets[local_setting]))
 except Exception:
     pass
 
@@ -239,7 +240,7 @@ with st.sidebar:
     api_sync = api_tables.get("source_metadata", pd.DataFrame())
     if not api_sync.empty:
         synced = api_sync.iloc[0]
-        st.caption("Dashboard and Gemini evidence use API-synced SQLite records.")
+        st.caption("Dashboard and Ollama evidence use API-synced SQLite records.")
         st.caption(
             f"Cricket API · {int(synced.get('matches', 0))} matches · "
             f"{int(synced.get('deliveries', 0)):,} deliveries · "
@@ -249,11 +250,8 @@ with st.sidebar:
     else:
         st.caption("Cricket API data not synced yet · run scripts/sync_ipl_2026_api.py")
     st.markdown("---")
-    if os.getenv("GEMINI_API_KEY"):
-        st.success("Gemini connected", icon="✨")
-    else:
-        st.warning("Gemini key required", icon="🔑")
-    st.caption("Analyst responses are Gemini-generated; there is no local answer fallback.")
+    st.info("Local AI · Ollama", icon="🦙")
+    st.caption("Analyst answers use local Ollama models with SQLite vector and read-only SQL retrieval.")
 
 if section == "Match centre":
     heading("SEASON OVERVIEW", "IPL 2026", "The season at a glance: league phase, playoffs, scoring, and recent results.")
@@ -539,14 +537,13 @@ elif section == "Match index":
             )
 
 elif section == "Ask the analyst":
-    heading("GEMINI · IPL 2026", "The analyst", "Ask about match facts, player performance, team trends, or tactical ways to improve a side's chances.")
+    heading("OLLAMA · IPL 2026", "The analyst", "Ask about match facts, player performance, team trends, or tactical ways to improve a side's chances.")
     st.markdown(
-        '<div class="analyst-intro"><strong>Your IPL data, answered by Gemini</strong>'
-        '<p>Ask in everyday language. Answers are grounded in the season database and can use follow-up context from this chat.</p></div>',
+        '<div class="analyst-intro"><strong>Your IPL data, answered locally</strong>'
+        '<p>Ask in everyday language. Answers use local vector retrieval, read-only SQL for exact statistics, and follow-up context from this chat.</p></div>',
         unsafe_allow_html=True,
     )
-    if not os.getenv("GEMINI_API_KEY"):
-        st.markdown('<div class="callout">Gemini is not configured. Add <code>GEMINI_API_KEY</code> to <code>.env</code> or Streamlit secrets to enable generated answers.</div>', unsafe_allow_html=True)
+    st.caption("First-time setup: install Ollama, then run `ollama pull qwen3:8b` and `ollama pull nomic-embed-text`.")
     conversations = load_chat_conversations()
     conversation_ids = set(conversations["id"].astype(str)) if not conversations.empty else set()
     active_chat = st.session_state.get("analyst_chat_picker")
@@ -608,7 +605,13 @@ elif section == "Ask the analyst":
         with st.chat_message("user"):
             st.write(prompt)
         with st.chat_message("assistant"):
-            with st.spinner("Asking Gemini..."):
+            with st.status("Searching IPL records and preparing the local model...", expanded=False) as analyst_status:
+                def update_index_progress(done: int, total: int) -> None:
+                    if done >= total:
+                        analyst_status.update(label="Vector index ready · generating the grounded answer...")
+                    else:
+                        analyst_status.update(label=f"Building local vector index · {done:,}/{total:,} evidence records")
+
                 try:
                     response, mode = answer_question(
                         prompt, matches, batters, bowlers, chat_history.tail(8),
@@ -616,29 +619,22 @@ elif section == "Ask the analyst":
                         teams=team_stats, match_batting=match_batting,
                         match_bowling=match_bowling, metadata=dataset_metadata,
                         api_tables=api_tables,
+                        progress_callback=update_index_progress,
                     )
                 except Exception as error:
                     api_error = getattr(error, "cause", error)
-                    error_stage = getattr(error, "stage", "Gemini request")
-                    error_status = str(getattr(api_error, "status", getattr(error, "status", ""))).upper()
-                    error_code = str(getattr(api_error, "code", getattr(error, "code", ""))).upper()
+                    error_stage = getattr(error, "stage", "Ollama request")
                     error_detail = str(api_error).casefold()
                     retryable_error = True
-                    if error_status == "DEADLINE_EXCEEDED" or error_code == "504" or "timeout" in type(api_error).__name__.casefold():
-                        st.error(f"Gemini {error_stage.lower()} timed out. Try again shortly. The question was not saved as an answer.")
-                    elif error_code in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"} or error_status in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
-                        daily_quota = any(marker in error_detail for marker in ("per_day", "per day", "per-day", "free_tier", "free tier", "requests per day"))
-                        if daily_quota:
-                            st.error(f"Gemini {error_stage.lower()} was rejected because the configured Google AI project has exhausted its daily/free-tier quota. No answer was generated or saved. Wait for that quota to reset, or enable billing / use an API key from a project with available Gemini quota.")
-                            st.link_button("Check Gemini usage and limits", "https://aistudio.google.com/rate-limit")
-                            retryable_error = False
-                        else:
-                            st.error(f"Gemini {error_stage.lower()} was rate-limited (HTTP 429). Wait about a minute and retry. If it keeps happening, check that API key project's requests-per-minute and token quotas in Google AI Studio. The answer was not generated or saved.")
-                    elif error_status == "UNAVAILABLE" or error_code in {"500", "502", "503"}:
-                        st.error(f"Gemini {error_stage.lower()} is temporarily unavailable. Retry shortly; no answer was saved.")
+                    if "cannot connect to ollama" in error_detail or "connection refused" in error_detail:
+                        st.error("Ollama is not running. Start the Ollama app, then retry; no answer was saved.")
+                    elif "model" in error_detail and ("not found" in error_detail or "pull" in error_detail):
+                        st.error("An Ollama model is missing. Run `ollama pull qwen3:8b` and `ollama pull nomic-embed-text`, then retry.")
+                    elif "timeout" in error_detail or "timed out" in error_detail:
+                        st.error(f"Local {error_stage.lower()} timed out. Try again after the model finishes loading; no answer was saved.")
                     else:
-                        st.error(f"Gemini {error_stage.lower()} failed ({type(api_error).__name__}). Check the API key, model setting, or connection and try again.")
-                    if retryable_error and st.button("Retry this question with Gemini", key=f"retry_gemini_{selected_chat}"):
+                        st.error(f"Local {error_stage.lower()} failed ({type(api_error).__name__}): {api_error}")
+                    if retryable_error and st.button("Retry this question locally", key=f"retry_ollama_{selected_chat}"):
                         st.session_state["analyst_suggested_prompt"] = prompt
                         st.rerun()
                 else:
