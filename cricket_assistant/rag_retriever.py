@@ -276,6 +276,11 @@ class RagRetriever:
         player_name = self._player_name(query)
         player_names = self._player_names(query)
         playoff_stage = self._playoff_stage(query)
+        team_match_query = bool(
+            team_name
+            and len(team_names) == 1
+            and re.search(r"\b(matches|fixtures|results)\b|match\s+history", query, re.I)
+        )
         comparison_query = bool(re.search(r"\b(compare|comparison|versus|vs\.?|against|between|performance|performances|head[ -]to[ -]head)\b", query, re.I))
         over = self._identifier(query, r"\bover(?:_number)?\s*(?:number\s*)?(?:#|no\.?\s*)?(\d+)\b")
         innings_number = self._identifier(query, r"\b(?:innings\s*(\d+)|(?<!\d)(\d+)(?:st|nd|rd|th)\s+innings)\b")
@@ -375,6 +380,21 @@ class RagRetriever:
                 i for i, d in enumerate(self.documents)
                 if d.source in {"batters", "bowlers", "fielding_stats", "fielding", "match_batting", "match_bowling", "api_roster"}
                 and any(str(d.row.get(column, "")).casefold() in named_players for column in ("player", "batter", "bowler"))
+            }
+        elif team_match_query:
+            match_ids = {
+                str(document.row.get("match_id", ""))
+                for document in self.documents
+                if document.source == "matches"
+                and team_name.casefold() in {
+                    str(document.row.get("team", "")).casefold(),
+                    str(document.row.get("opponent", "")).casefold(),
+                }
+            }
+            candidate_indexes = {
+                index for index, document in enumerate(self.documents)
+                if document.source in {"matches", "innings"}
+                and str(document.row.get("match_id", "")) in match_ids
             }
         elif len(team_names) >= 2 and (comparison_query or re.search(r"\b(match(?:es)?|played)\b", query, re.I)):
             match_ids = {

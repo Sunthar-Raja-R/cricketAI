@@ -22,9 +22,12 @@ class OllamaClient:
 
     def __init__(self) -> None:
         self.base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
-        self.model = os.getenv("OLLAMA_MODEL", "qwen3:8b").strip()
+        self.model = os.getenv("OLLAMA_MODEL", "qwen3:4b").strip()
         self.embedding_model = os.getenv("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text").strip()
         self.timeout = max(5, min(int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "600")), 1800))
+        self.keep_alive = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip()
+        self.context_size = max(2048, min(int(os.getenv("OLLAMA_NUM_CTX", "4096")), 32768))
+        self.max_output_tokens = max(128, min(int(os.getenv("OLLAMA_NUM_PREDICT", "192")), 2048))
         # RagRetriever already consumes a provider-neutral shape with this interface.
         self.models = self
 
@@ -51,19 +54,34 @@ class OllamaClient:
             ) from error
 
     def embed_content(self, *, model: str, contents: str | list[str]):
-        response = self._post("/api/embed", {"model": model, "input": contents})
+        response = self._post(
+            "/api/embed",
+            {"model": model, "input": contents, "keep_alive": self.keep_alive},
+        )
         embeddings = [SimpleNamespace(values=vector) for vector in response.get("embeddings", [])]
         return SimpleNamespace(embeddings=embeddings)
 
     def chat(self, *, messages: list[dict], tools: list[dict]) -> dict:
-        return self._post(
-            "/api/chat",
-            {
-                "model": self.model,
-                "messages": messages,
-                "tools": tools,
-                "stream": False,
-                "think": False,
-                "options": {"temperature": 0.1, "num_ctx": 8192},
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": 0.1,
+                "num_ctx": self.context_size,
+                "num_predict": self.max_output_tokens,
             },
-        )
+        }
+        # Constrain the user-facing response shape without affecting the
+        # planner's native SQL tool calls.
+        if not tools:
+            payload["format"] = {
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+                "additionalProperties": False,
+            }
+        return self._post("/api/chat", payload)

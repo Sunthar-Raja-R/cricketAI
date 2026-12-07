@@ -64,7 +64,10 @@ st.set_page_config(
 )
 
 try:
-    for local_setting in ("OLLAMA_BASE_URL", "OLLAMA_MODEL", "OLLAMA_EMBEDDING_MODEL", "OLLAMA_TIMEOUT_SECONDS"):
+    for local_setting in (
+        "OLLAMA_BASE_URL", "OLLAMA_MODEL", "OLLAMA_EMBEDDING_MODEL", "OLLAMA_TIMEOUT_SECONDS",
+        "OLLAMA_KEEP_ALIVE", "OLLAMA_NUM_CTX", "OLLAMA_NUM_PREDICT",
+    ):
         if st.secrets.get(local_setting):
             os.environ.setdefault(local_setting, str(st.secrets[local_setting]))
 except Exception:
@@ -543,7 +546,7 @@ elif section == "Ask the analyst":
         '<p>Ask in everyday language. Answers use local vector retrieval, read-only SQL for exact statistics, and follow-up context from this chat.</p></div>',
         unsafe_allow_html=True,
     )
-    st.caption("First-time setup: install Ollama, then run `ollama pull qwen3:8b` and `ollama pull nomic-embed-text`.")
+    st.caption("First-time setup: install Ollama, then run `ollama pull qwen3:4b` and `ollama pull nomic-embed-text`.")
     conversations = load_chat_conversations()
     conversation_ids = set(conversations["id"].astype(str)) if not conversations.empty else set()
     active_chat = st.session_state.get("analyst_chat_picker")
@@ -629,7 +632,7 @@ elif section == "Ask the analyst":
                     if "cannot connect to ollama" in error_detail or "connection refused" in error_detail:
                         st.error("Ollama is not running. Start the Ollama app, then retry; no answer was saved.")
                     elif "model" in error_detail and ("not found" in error_detail or "pull" in error_detail):
-                        st.error("An Ollama model is missing. Run `ollama pull qwen3:8b` and `ollama pull nomic-embed-text`, then retry.")
+                        st.error("An Ollama model is missing. Run `ollama pull qwen3:4b` and `ollama pull nomic-embed-text`, then retry.")
                     elif "timeout" in error_detail or "timed out" in error_detail:
                         st.error(f"Local {error_stage.lower()} timed out. Try again after the model finishes loading; no answer was saved.")
                     else:

@@ -32,7 +32,7 @@ Boundary is a Streamlit IPL analyst. Cricket records, chat history, and inspecta
 5. Install [Ollama](https://ollama.com/download), open it, and download the suggested local models once:
 
    ```powershell
-   ollama pull qwen3:8b
+   ollama pull qwen3:4b
    ollama pull nomic-embed-text
    ```
 
@@ -72,7 +72,7 @@ Team colors come from the same module and appear on team badges and table labels
 
 The dashboard and analyst read SQLite; after an API sync, all dashboard aggregates are rebuilt from the API source tables. For each question, Boundary embeds the question locally, searches the full SQLite-backed vector corpus, and gives that evidence to the Ollama model. When exact statistics or calculations are needed, the model may call a read-only SQL tool. SQLite authorizer rules restrict queries to approved cricket tables, reject writes, cap results at 100 rows, and stop queries after five seconds. Recent conversation resolves follow-up references but is never treated as factual evidence. If Ollama or embedding retrieval fails, the analyst reports the error instead of generating an unsupported answer. `OLLAMA_MODEL`, `OLLAMA_EMBEDDING_MODEL`, `OLLAMA_BASE_URL`, and `OLLAMA_TIMEOUT_SECONDS` configure the local service. The existing SQLite vector tables serve as the persistent vector store, avoiding a second database and preserving the readable embedding proof.
 
-The models run locally after they have been downloaded; there is no per-question hosted inference API key or quota. This dataset is source-derived, not a live feed; it contains no injury, pitch, or current-availability data.
+The default chat model is `qwen3:4b`, chosen for stronger local SQL planning and answer quality. The smaller `qwen3:1.7b` is available for speed-first use, and `qwen3:8b` for quality-first use at slower speed. The client keeps the chat and embedding models resident for 30 minutes by default, uses a 4,096-token context, and allows up to 192 generated tokens for concise explanations; match scorecard tables are formatted directly from exact SQL rows. Adjust `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_CTX`, and `OLLAMA_NUM_PREDICT` if needed. The chat UI shows elapsed time beside the model name. The models run locally after they have been downloaded; there is no per-question hosted inference API key or quota. This dataset is source-derived, not a live feed; it contains no injury, pitch, or current-availability data.
 
 The analyst keeps separate conversations in SQLite. Use **New chat** to start a clean thread, the conversation picker to reopen a prior thread, or **Clear chat** to remove messages from only the selected conversation.
 
