@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from PIL import Image
 
 from cricket_assistant.ai_engine import answer_question
+from cricket_assistant.player_names import PLAYER_DISPLAY_NAMES
 from cricket_assistant.data_store import (
     DATA_DIR,
     append_chat,
@@ -49,13 +50,6 @@ from cricket_assistant.team_names import (
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
-PLAYER_DISPLAY_NAMES = {
-    "V Suryavanshi": "Vaibhav Suryavanshi", "B Sai Sudharsan": "Sai Sudharsan",
-    "V Kohli": "Virat Kohli", "H Klaasen": "Heinrich Klaasen", "MR Marsh": "Mitchell Marsh",
-    "JC Buttler": "Jos Buttler", "K Rabada": "Kagiso Rabada", "B Kumar": "Bhuvneshwar Kumar",
-    "JC Archer": "Jofra Archer", "A Kamboj": "Anshul Kamboj",
-}
-
 st.set_page_config(
     page_title="Boundary | Cricket intelligence",
     page_icon="🏏",

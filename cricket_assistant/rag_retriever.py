@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cricket_assistant.data_store import load_cached_vectors, save_cached_vectors, save_embedding_proof
+from cricket_assistant.player_names import resolve_player_mentions
 from cricket_assistant.team_names import TEAM_ABBREVIATIONS, TEAM_ALIASES
 
 import numpy as np
@@ -212,16 +213,7 @@ class RagRetriever:
             for column in ("player", "bowler", "batter")
             if document.row.get(column)
         }
-        full_matches = [name for name in candidates if re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", query, re.I)]
-        if full_matches:
-            return sorted(full_matches, key=len, reverse=True)
-        words = set(_tokens(query))
-        surname_counts = Counter(name.split()[-1].casefold() for name in candidates)
-        return sorted(
-            (name for name in candidates if name.split()[-1].casefold() in words and surname_counts[name.split()[-1].casefold()] == 1),
-            key=len,
-            reverse=True,
-        )
+        return resolve_player_mentions(query, candidates)
 
     @staticmethod
     def _playoff_stage(query: str) -> str | None:
@@ -353,9 +345,36 @@ class RagRetriever:
                 == top_scores.get(str(d.row.get("team", "")))
             ]
             candidate_indexes = set(ranked_indexes)
-        elif re.search(r"\b(highest|most|top|leading|leader|maximum)\b", query, re.I) and not (len(team_names) >= 2 and comparison_query or len(player_names) >= 2):
-            if re.search(r"\b(wickets?|bowling|bowler)\b", query, re.I):
-                rank_source, rank_column = "bowlers", "wickets"
+        elif re.search(r"\b(highest|most|top|leading|leader|maximum|greatest|best|least|lowest|fewest|smallest|minimum|worst)\b", query, re.I) and not (len(team_names) >= 2 and comparison_query or len(player_names) >= 2):
+            if re.search(r"\b(catches?|caught)\b", query, re.I):
+                rank_source, rank_column = "fielding", "catches"
+            elif re.search(r"\bstumpings?\b", query, re.I):
+                rank_source, rank_column = "fielding", "stumpings"
+            elif re.search(r"\brun[ -]?outs?\b", query, re.I):
+                rank_source, rank_column = "fielding", "run_outs"
+            elif re.search(r"\b(wickets?|bowling|bowler)\b", query, re.I):
+                if re.search(r"\beconom(?:y|ies)\b", query, re.I):
+                    rank_source, rank_column = "bowlers", "economy"
+                elif re.search(r"\baverages?\b", query, re.I):
+                    rank_source, rank_column = "bowlers", "average"
+                elif re.search(r"\bstrike\s+rates?\b", query, re.I):
+                    rank_source, rank_column = "bowlers", "strike_rate"
+                else:
+                    rank_source, rank_column = "bowlers", "wickets"
+            elif re.search(r"\bsixes?\b|\bsix\b", query, re.I):
+                rank_source, rank_column = "batters", "sixes"
+            elif re.search(r"\bfours?\b", query, re.I):
+                rank_source, rank_column = "batters", "fours"
+            elif re.search(r"\b(?:hundreds?|centuries|100s?)\b", query, re.I):
+                rank_source, rank_column = "batters", "hundreds"
+            elif re.search(r"\b(?:fifties|half[ -]?centur(?:y|ies)|50s?)\b", query, re.I):
+                rank_source, rank_column = "batters", "fifties"
+            elif re.search(r"\baverage\b", query, re.I):
+                rank_source, rank_column = "batters", "average"
+            elif re.search(r"\bstrike\s+rates?\b", query, re.I):
+                rank_source, rank_column = "batters", "strike_rate"
+            elif re.search(r"\b(highest\s+score|top\s+score|individual\s+score)\b", query, re.I):
+                rank_source, rank_column = "batters", "highest_score"
             elif not team_name and re.search(r"\bteams?\b", query, re.I):
                 rank_source = "team_stats"
                 rank_column = "runs_scored" if re.search(r"\bruns?\b", query, re.I) else "points" if re.search(r"\bpoints?\b", query, re.I) else "wins" if re.search(r"\bwins?\b", query, re.I) else "net_run_rate"
@@ -363,6 +382,9 @@ class RagRetriever:
                 rank_source, rank_column = "team_stats", "points" if re.search(r"\bpoints?\b", query, re.I) else "wins" if re.search(r"\bwins?\b", query, re.I) else "net_run_rate"
             else:
                 rank_source, rank_column = "batters", "runs"
+            ascending = bool(re.search(r"\b(lowest|least|fewest|smallest|minimum)\b", query, re.I))
+            if re.search(r"\bbest\b", query, re.I) and rank_source == "bowlers" and rank_column in {"economy", "average", "strike_rate"}:
+                ascending = True
             ranked = [
                 i for i, d in enumerate(self.documents)
                 if d.source == rank_source
@@ -370,7 +392,7 @@ class RagRetriever:
             ]
             ranked.sort(
                 key=lambda i: pd.to_numeric(pd.Series([self.documents[i].row.get(rank_column)]), errors="coerce").fillna(-1).iloc[0],
-                reverse=True,
+                reverse=not ascending,
             )
             ranked_indexes = ranked
             candidate_indexes = set(ranked[:20])
@@ -466,7 +488,7 @@ class RagRetriever:
             }
 
         structured = structured_detail or bool(team_name or player_name or playoff_stage or len(team_names) >= 2) or bool(
-            re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful)\b", query, re.I)
+            re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful|best|least|fewest|smallest|minimum)\b", query, re.I)
         )
         # Every production question is embedded and vector-ranked against the
         # full SQLite-backed corpus; structured selectors only narrow results.

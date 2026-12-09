@@ -9,6 +9,7 @@ import pandas as pd
 
 from cricket_assistant.rag_retriever import RagRetriever
 from cricket_assistant.ollama_client import OllamaClient
+from cricket_assistant.player_names import PLAYER_DISPLAY_NAMES, resolve_player_mentions
 from cricket_assistant.sql_agent import execute_readonly_query, get_database_schema
 from cricket_assistant.team_names import (
     TEAM_ABBREVIATIONS,
@@ -164,6 +165,8 @@ Answer from retrieved SQLite evidence and any read-only SQL results. Use recent 
 
 Interpret team player lists as IPL 2026 participants, including both batting records and bowling records. Use the matching participant rows in the evidence and list all returned names when asked for all players. Do not describe participants as the official contracted squad unless the evidence says so.
 
+Use the correct evidence table for each statistic: `batters` contains season batting totals (runs, fours, sixes, average, strike rate); `bowlers` contains season bowling totals (overs, wickets, economy); `fielding` contains catches, stumpings, and run-outs; `matches` and `innings` contain match outcomes and innings totals; `match_batting` and `match_bowling` contain individual match scorecards. Do not claim a statistic is absent before checking its corresponding evidence table and SQL rows.
+
 Use exact values and cite dates, teams, innings, or match IDs when present. Distinguish individual batter runs from team totals and bowler wickets from other dismissals. For season wins and losses, use team_stats. For lowest-scoring matches, compare combined innings runs unless asked for one innings or team, and include the date and scores. For rankings, state the metric and scope; for comparisons, compare like measures over the same scope. If a question asks about a match between teams, use only their shared match records. For suggestions about how a team could improve, separate evidence from conditional advice and do not promise an outcome. The database is historical IPL 2026 data, not a live feed; pitch, toss, injury, and current availability information may be absent.
 
 RECENT CONVERSATION:
@@ -207,6 +210,10 @@ def _team_reference() -> str:
         suffix = f" (also known as {aliases})" if aliases else ""
         rows.append(f"{code} = {team}{suffix}")
     return "\n".join(rows)
+
+
+def _player_reference() -> str:
+    return "\n".join(f"{label} = {display_name}" for label, display_name in PLAYER_DISPLAY_NAMES.items())
 
 
 def _match_ids_from_results(results: list[str]) -> list[str]:
@@ -337,6 +344,268 @@ def _ground_team_history_summary(answer: str, result: str, team: str) -> str:
             "the complete scores, results, venues, and Player of the Match details are below."
         )
     return answer
+
+
+def _stat_leader_request(question: str, *team_frames: pd.DataFrame | None) -> tuple[str, str, str, str | None] | None:
+    """Map common season-stat ranking language to its authoritative SQLite column."""
+    if not re.search(r"\b(most|highest|top|leading|leader|maximum|greatest|best|least|lowest|fewest|smallest|minimum|worst)\b", question, re.I):
+        return None
+    if re.search(r"\b(each|every|per)\s+team\b|\bteam by team\b", question, re.I):
+        return None
+
+    teams = {
+        str(value).strip()
+        for frame in team_frames
+        if frame is not None and "team" in frame.columns
+        for value in frame["team"].dropna().unique()
+    }
+    mentioned_teams = [team for team in teams if RagRetriever._team_mentioned(question, team)]
+    if len(mentioned_teams) > 1:
+        return None
+    team = mentioned_teams[0] if mentioned_teams else None
+    team_question = bool(re.search(r"\bteams?\b", question, re.I))
+    if re.search(r"\b(catches?|caught)\b", question, re.I):
+        table, column = "fielding_stats", "catches"
+    elif re.search(r"\bstumpings?\b", question, re.I):
+        table, column = "fielding_stats", "stumpings"
+    elif re.search(r"\brun[ -]?outs?\b", question, re.I):
+        table, column = "fielding_stats", "run_outs"
+    elif re.search(r"\bwickets?\b", question, re.I):
+        table, column = "bowlers", "wickets"
+    elif re.search(r"\beconom(?:y|ies)\b", question, re.I):
+        table, column = "bowlers", "economy"
+    elif re.search(r"\b(?:bowling\s+)?averages?\b", question, re.I) and re.search(r"\b(bowling|bowler)\b", question, re.I):
+        table, column = "bowlers", "average"
+    elif re.search(r"\b(?:bowling\s+)?strike\s+rates?\b", question, re.I) and re.search(r"\b(bowling|bowler)\b", question, re.I):
+        table, column = "bowlers", "strike_rate"
+    elif re.search(r"\b(five|5)[ -]?wicket\s+hauls?\b", question, re.I):
+        table, column = "bowlers", "five_wicket_hauls"
+    elif re.search(r"\b(four|4)[ -]?wicket\s+hauls?\b", question, re.I):
+        table, column = "bowlers", "four_wicket_hauls"
+    elif re.search(r"\bsixes?\b|\bsix\b", question, re.I):
+        table, column = "batters_by_team" if team_question and not re.search(r"\b(player|batter|batsman|scorer)\b", question, re.I) else "batters", "sixes"
+    elif re.search(r"\bfours?\b", question, re.I):
+        table, column = "batters_by_team" if team_question and not re.search(r"\b(player|batter|batsman|scorer)\b", question, re.I) else "batters", "fours"
+    elif re.search(r"\b(?:hundreds?|centuries|100s?)\b", question, re.I):
+        table, column = "batters", "hundreds"
+    elif re.search(r"\b(?:fifties|half[ -]?centur(?:y|ies)|50s?)\b", question, re.I):
+        table, column = "batters", "fifties"
+    elif re.search(r"\b(?:batting\s+)?averages?\b", question, re.I):
+        table, column = "batters", "average"
+    elif re.search(r"\bstrike\s+rates?\b", question, re.I):
+        table, column = "batters", "strike_rate"
+    elif re.search(r"\b(highest\s+score|top\s+score|individual\s+score)\b", question, re.I):
+        table, column = "batters", "highest_score"
+    elif re.search(r"\b(runs?|scorer|batter|batsman)\b", question, re.I):
+        table, column = ("team_stats", "runs_scored") if team_question and not re.search(r"\b(player|batter|batsman|scorer)\b", question, re.I) else ("batters", "runs")
+    elif re.search(r"\b(wins?|won|victories)\b", question, re.I) and team_question:
+        table, column = "team_stats", "wins"
+    elif re.search(r"\b(loss(?:es)?|lost|defeats?)\b", question, re.I) and team_question:
+        table, column = "team_stats", "losses"
+    elif re.search(r"\bpoints?\b", question, re.I) and team_question:
+        table, column = "team_stats", "points"
+    elif re.search(r"\bnet\s+run\s+rate\b", question, re.I) and team_question:
+        table, column = "team_stats", "net_run_rate"
+    else:
+        return None
+
+    order = "ASC" if re.search(r"\b(lowest|least|fewest|smallest|minimum|worst)\b", question, re.I) else "DESC"
+    if re.search(r"\bbest\b", question, re.I) and table == "bowlers" and column in {"economy", "average", "strike_rate"}:
+        order = "ASC"
+    return table, column, order, team
+
+
+def _stat_leader_query(request: tuple[str, str, str, str | None]) -> str:
+    table, column, order, team = request
+    allowed = {
+        "batters": {"runs", "sixes", "fours", "hundreds", "fifties", "average", "strike_rate", "highest_score"},
+        "bowlers": {"wickets", "economy", "average", "strike_rate", "five_wicket_hauls", "four_wicket_hauls"},
+        "fielding_stats": {"catches", "stumpings", "run_outs"},
+        "team_stats": {"runs_scored", "wins", "losses", "points", "net_run_rate"},
+        "batters_by_team": {"sixes", "fours"},
+    }
+    if table not in allowed or column not in allowed[table] or order not in {"ASC", "DESC"}:
+        return '{"error":"Unsupported ranking request."}'
+    safe_team = team.replace("'", "''") if team else None
+    if table == "batters_by_team":
+        filter_sql = f" WHERE team = '{safe_team}'" if safe_team else ""
+        sort = "MIN" if order == "ASC" else "MAX"
+        sql = (
+            f"SELECT team, SUM(CAST({column} AS REAL)) AS {column} FROM batters{filter_sql} GROUP BY team "
+            f"HAVING SUM(CAST({column} AS REAL)) = (SELECT {sort}(total) FROM "
+            f"(SELECT SUM(CAST({column} AS REAL)) AS total FROM batters{filter_sql} GROUP BY team)) "
+            "ORDER BY team"
+        )
+        return execute_readonly_query(sql)
+    team_filter = f" WHERE team = '{safe_team}'" if safe_team else ""
+    condition = f"CAST({column} AS REAL) = (SELECT {('MIN' if order == 'ASC' else 'MAX')}(CAST({column} AS REAL)) FROM {table}{team_filter})"
+    if safe_team:
+        condition += f" AND team = '{safe_team}'"
+    return execute_readonly_query(f"SELECT * FROM {table} WHERE {condition} ORDER BY {column} {order}")
+
+
+def _ground_stat_leader_answer(answer: str, result: str, request: tuple[str, str, str, str | None]) -> str:
+    table, column, order, _team = request
+    try:
+        payload = json.loads(result)
+        rows = payload.get("rows", [])
+    except (json.JSONDecodeError, AttributeError):
+        return answer
+    if not rows or payload.get("error"):
+        return answer
+
+    metric_labels = {
+        "runs": "runs", "runs_scored": "runs", "sixes": "sixes", "fours": "fours",
+        "wickets": "wickets", "catches": "catches", "stumpings": "stumpings", "run_outs": "run-outs",
+        "average": "average", "strike_rate": "strike rate", "economy": "economy",
+        "highest_score": "highest score", "hundreds": "hundreds", "fifties": "fifties",
+        "five_wicket_hauls": "five-wicket hauls", "four_wicket_hauls": "four-wicket hauls",
+        "wins": "wins", "losses": "losses", "points": "points", "net_run_rate": "net run rate",
+    }
+    label = metric_labels.get(column, column.replace("_", " "))
+    entity_column = "team" if table in {"team_stats", "batters_by_team"} else "player" if "player" in rows[0] else "bowler"
+    value = str(rows[0].get(column, ""))
+    entities = [str(row.get(entity_column, "")) for row in rows]
+
+    def mentioned(entity: str) -> bool:
+        display = PLAYER_DISPLAY_NAMES.get(entity, entity)
+        candidates = (entity, display, team_abbreviation(entity)) if entity_column == "team" else (entity, display)
+        return any(re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", answer, re.I) for name in candidates if name)
+
+    metric_present = bool(re.search(rf"\b{re.escape(label)}\b", answer, re.I))
+    teams_present = all(
+        re.search(rf"(?<![\w]){re.escape(str(row.get('team', '')))}(?![\w])", answer, re.I)
+        or re.search(rf"(?<![\w]){re.escape(team_abbreviation(row.get('team', '')))}(?![\w])", answer, re.I)
+        for row in rows if table == "fielding_stats" and row.get("team")
+    )
+    if all(mentioned(entity) for entity in entities) and teams_present and value and re.search(rf"(?<![\w.]){re.escape(value)}(?![\w.])", answer) and metric_present:
+        return answer
+
+    if entity_column == "team":
+        names = [team_abbreviation(entity) for entity in entities]
+    else:
+        names = [PLAYER_DISPLAY_NAMES.get(entity, entity) for entity in entities]
+        names = [f"{name} ({team_abbreviation(row.get('team', ''))})" if row.get("team") else name for name, row in zip(names, rows)]
+    direction = "led" if order == "DESC" else "had the lowest"
+    if len(names) == 1:
+        verb = "led" if order == "DESC" else "had the lowest"
+        return f"{names[0]} {verb} {label} with {value}."
+    return f"{', '.join(names)} tied for the {('highest' if order == 'DESC' else 'lowest')} {label} with {value}."
+
+
+def _player_for_question(question: str, *frames: tuple[pd.DataFrame | None, tuple[str, ...]]) -> str | None:
+    if re.search(
+        r"\b(compare|comparison|versus|vs\.?|between|head[ -]to[ -]head|match|game|innings?|over|final|semifinal|eliminator)\b"
+        r"|\b20\d{2}-\d{2}-\d{2}\b",
+        question,
+        re.I,
+    ):
+        return None
+    candidates: set[str] = set()
+    for frame, columns in frames:
+        if frame is None:
+            continue
+        for column in columns:
+            if column in frame.columns:
+                candidates.update(str(value).strip() for value in frame[column].dropna() if str(value).strip())
+    mentions = resolve_player_mentions(question, candidates)
+    return mentions[0] if len(mentions) == 1 else None
+
+
+def _player_profile_queries(player: str) -> list[str]:
+    safe_player = player.replace("'", "''")
+    queries = (
+        ("batters", "player"),
+        ("bowlers", "bowler"),
+        ("fielding_stats", "player"),
+    )
+    return [
+        execute_readonly_query(f"SELECT * FROM {table} WHERE {column} = '{safe_player}' COLLATE NOCASE")
+        for table, column in queries
+    ]
+
+
+def _ground_player_profile_answer(answer: str, results: list[str], player: str, question: str) -> str:
+    rows_by_table: dict[str, dict] = {}
+    for result in results:
+        try:
+            payload = json.loads(result)
+        except json.JSONDecodeError:
+            continue
+        columns = payload.get("columns", [])
+        rows = payload.get("rows", [])
+        if not rows:
+            continue
+        if "highest_score" in columns:
+            rows_by_table["batting"] = rows[0]
+        elif "wickets" in columns and "economy" in columns:
+            rows_by_table["bowling"] = rows[0]
+        elif "catches" in columns and "stumpings" in columns:
+            rows_by_table["fielding"] = rows[0]
+    if not rows_by_table:
+        return answer
+
+    refuses_data = re.search(
+        r"\b(no data|no information|does not contain|do not contain|not included|cannot be determined|unavailable|not available)\b",
+        answer,
+        re.I,
+    )
+    display_name = PLAYER_DISPLAY_NAMES.get(player, player)
+    has_player = any(
+        re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", answer, re.I)
+        for name in (player, display_name, *display_name.split())
+    )
+    team = next((row.get("team") for row in rows_by_table.values() if row.get("team")), "")
+    team_requested = bool(re.search(r"\b(which team|what team|team does|belongs to|from which team)\b", question, re.I))
+    has_team = bool(team) and (
+        re.search(rf"(?<![\w]){re.escape(str(team))}(?![\w])", answer, re.I)
+        or re.search(rf"(?<![\w]){re.escape(team_abbreviation(team))}(?![\w])", answer, re.I)
+    )
+    metric_columns = {
+        "runs": ("batting", "runs", r"\bruns?\b"),
+        "sixes": ("batting", "sixes", r"\bsixes?\b|\bsix\b"),
+        "fours": ("batting", "fours", r"\bfours?\b"),
+        "average": ("batting", "average", r"\b(?:batting\s+)?averages?\b"),
+        "strike_rate": ("batting", "strike_rate", r"\bstrike\s+rates?\b"),
+        "wickets": ("bowling", "wickets", r"\bwickets?\b"),
+        "economy": ("bowling", "economy", r"\beconom(?:y|ies)\b"),
+        "catches": ("fielding", "catches", r"\bcatches?\b"),
+        "stumpings": ("fielding", "stumpings", r"\bstumpings?\b"),
+        "run_outs": ("fielding", "run_outs", r"\brun[ -]?outs?\b"),
+    }
+    missing_requested_value = False
+    for table, column, pattern in metric_columns.values():
+        if re.search(pattern, question, re.I) and table in rows_by_table:
+            value = str(rows_by_table[table].get(column, ""))
+            if value and not re.search(rf"(?<![\w.]){re.escape(value)}(?![\w.])", answer):
+                missing_requested_value = True
+                break
+    if not refuses_data and has_player and not missing_requested_value and (not team_requested or has_team):
+        return answer
+
+    parts: list[str] = []
+    batting = rows_by_table.get("batting")
+    if batting:
+        parts.append(
+            f"batting: {batting.get('runs')} runs, {batting.get('sixes')} sixes, {batting.get('fours')} fours, "
+            f"average {batting.get('average')}, strike rate {batting.get('strike_rate')}, "
+            f"high score {batting.get('highest_score')}"
+        )
+    bowling = rows_by_table.get("bowling")
+    if bowling:
+        parts.append(
+            f"bowling: {bowling.get('wickets')} wickets in {bowling.get('overs')} overs, "
+            f"economy {bowling.get('economy')}"
+        )
+    fielding = rows_by_table.get("fielding")
+    if fielding:
+        parts.append(
+            f"fielding: {fielding.get('catches')} catches, {fielding.get('stumpings')} stumpings, "
+            f"{fielding.get('run_outs')} run-outs"
+        )
+    team_label = f" ({team_abbreviation(team)})" if team else ""
+    player_label = f"{display_name} ({player})" if display_name.casefold() != player.casefold() else display_name
+    return f"{player_label}{team_label}: " + "; ".join(parts) + "."
 
 
 def _final_answer_from_response(response: dict) -> str:
@@ -473,10 +742,22 @@ def answer_question(
         schema = get_database_schema()
         recent = _recent_turns(history)
         team_history_team = _team_match_history_request(question, matches)
+        stat_leader_request = _stat_leader_request(question, batters, bowlers, fielding, teams)
+        resolved_player = _player_for_question(
+            question,
+            (batters, ("player",)),
+            (bowlers, ("bowler",)),
+            (fielding, ("player",)),
+            (match_batting, ("player",)),
+            (match_bowling, ("bowler",)),
+        )
         planner_prompt = f"""You are Boundary's IPL 2026 database query planner. Do not answer the cricket question.
 If a database lookup, exact statistic, ranking, comparison, match fact, or player list would help answer it, call query_ipl_database. If the retrieved context alone is enough for a general explanation, return NO_SQL without calling a tool.
 Use only a single read-only SELECT against this schema. All numeric columns may be TEXT; CAST them before numeric sorting or aggregation. Use canonical team names from this mapping: {_team_reference()}
 For overall batting leaders, use the `batters` table and `CAST(runs AS REAL)`. Never use `matches` for batter season runs. For per-team batting leaders use ROW_NUMBER() partitioned by `team` in `batters`.
+For fielding leaders, use `fielding_stats`, not `team_stats` or `batters`: rank `catches`, `stumpings`, or `run_outs` by their numeric value and return the player's team.
+Player labels may be abbreviated in SQLite. Resolve these known names before writing SQL:
+{_player_reference()}
 For any match summary or full match-statistics request, retrieve the match's `matches` row (venue, result, stage, player of the match), all `innings`, `match_batting`, and `match_bowling` rows. Resolve follow-ups such as "that match" or "the final" using the conversation. If a date or match ID is known, use it for every query. Otherwise find the match ID from `matches` using the stage, then use that ID to query each other table. Issue separate tool calls for each table so no scorecard section is omitted.
 Schema:
 {schema}
@@ -488,6 +769,14 @@ Conversation for resolving follow-up references only:
             # planning problem. Still use the vector evidence above, then
             # retrieve every exact fixture row without relying on model SQL.
             sql_results = [_team_match_history_query(team_history_team)]
+            planner_message = {"content": "NO_SQL"}
+        elif resolved_player:
+            sql_results = _player_profile_queries(resolved_player)
+            planner_message = {"content": "NO_SQL"}
+        elif stat_leader_request:
+            # Vector retrieval runs first; exact season rankings are then
+            # selected from the table that owns the requested statistic.
+            sql_results = [_stat_leader_query(stat_leader_request)]
             planner_message = {"content": "NO_SQL"}
         else:
             plan = client.chat(
@@ -553,12 +842,22 @@ Conversation for resolving follow-up references only:
                 expansion_sources, f"{question}\n{recent}"
             )
 
+        player_identity_context = ""
+        if resolved_player:
+            display_name = PLAYER_DISPLAY_NAMES.get(resolved_player)
+            if display_name:
+                player_identity_context = (
+                    f"PLAYER NAME RESOLUTION: The user's player reference resolves to "
+                    f"{display_name}; the abbreviated database label is {resolved_player}.\n"
+                )
+
         final_prompt = f"""{prompt}
 
+{player_identity_context}
 DATABASE LOOKUP RESULTS:
 {result_context}
 
-Use retrieved evidence for cricket context. If database lookup results contain rows, they are authoritative for exact numbers, rankings, match results, and complete lists; do not infer a competing value from partial vector snippets. If a lookup failed or returned an error, say that the exact database result could not be retrieved rather than guessing. Never disclose analysis, scratch work, self-talk, or how you interpreted the prompt. Answer as the cricket analyst directly. Keep simple answers to one sentence and only use bullets when the user asks for a list. For team match-history requests, give one concise sentence introducing the retrieved IPL 2026 fixtures; the full fixture list is appended from SQLite. For detailed single-match requests, reply in exactly one complete sentence of at most 45 words (no bullets or line breaks) that includes date, stage, teams, venue, result, player of the match, and both innings totals if present. Never say a field is unspecified when the database row supplies it. Do not recreate scorecard rows in prose: the application appends all detailed statistics directly from SQLite. Return exactly one JSON object of the form {{"answer":"final response"}} and nothing outside that object.
+Use retrieved evidence for cricket context. If database lookup results contain rows, they are authoritative for exact numbers, rankings, match results, and complete lists; do not infer a competing value from partial vector snippets. If player-specific SQL rows are present, use them for that player's batting, bowling, and fielding statistics and never claim the data is missing. Database player labels may be abbreviated; use the matched alias in the retrieved evidence. If a lookup failed or returned no rows, say what is missing rather than guessing. Never disclose analysis, scratch work, self-talk, or how you interpreted the prompt. Answer as the cricket analyst directly. Keep simple answers to one sentence and only use bullets when the user asks for a list. For team match-history requests, give one concise sentence introducing the retrieved IPL 2026 fixtures; the full fixture list is appended from SQLite. For detailed single-match requests, reply in exactly one complete sentence of at most 45 words (no bullets or line breaks) that includes date, stage, teams, venue, result, player of the match, and both innings totals if present. Never say a field is unspecified when the database row supplies it. Do not recreate scorecard rows in prose: the application appends all detailed statistics directly from SQLite. Return exactly one JSON object of the form {{"answer":"final response"}} and nothing outside that object.
 """
         response = client.chat(
             messages=[
@@ -600,6 +899,14 @@ Use retrieved evidence for cricket context. If database lookup results contain r
         if team_history_team and sql_results:
             response_text = _ground_team_history_summary(
                 response_text, sql_results[0], team_history_team
+            )
+        if stat_leader_request and sql_results:
+            response_text = _ground_stat_leader_answer(
+                response_text, sql_results[0], stat_leader_request
+            )
+        if resolved_player and sql_results:
+            response_text = _ground_player_profile_answer(
+                response_text, sql_results, resolved_player, question
             )
         if scorecard_markdown:
             response_text = f"{response_text}\n\n{scorecard_markdown}"
