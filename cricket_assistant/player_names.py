@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 
 
 PLAYER_DISPLAY_NAMES = {
@@ -32,17 +33,14 @@ def resolve_player_mentions(query: str, candidates: set[str] | list[str]) -> lis
     """Resolve database labels from canonical names, known aliases, or surnames."""
     names = {str(name).strip() for name in candidates if str(name).strip()}
     matched: set[str] = set()
+    query_words = {
+        token.casefold() for token in re.findall(r"[a-z0-9]+", query, re.I) if len(token) >= 3
+    }
+    token_matches: dict[str, set[str]] = {}
     for name in names:
         variants = (name, *player_aliases(name))
         if any(re.search(rf"(?<![\w]){re.escape(variant)}(?![\w])", query, re.I) for variant in variants):
             matched.add(name)
-    if matched:
-        return sorted(matched, key=len, reverse=True)
-
-    words = {token.casefold() for token in re.findall(r"[a-z0-9]+", query, re.I)}
-    token_matches: dict[str, set[str]] = {}
-    for name in names:
-        variants = (name, *player_aliases(name))
         for token in {
             part.casefold()
             for variant in variants
@@ -50,10 +48,32 @@ def resolve_player_mentions(query: str, candidates: set[str] | list[str]) -> lis
             if len(part) >= 3
         }:
             token_matches.setdefault(token, set()).add(name)
+
     unique_token_matches = {
         name
         for token, matched_names in token_matches.items()
-        if token in words and len(matched_names) == 1
+        if token in query_words and len(matched_names) == 1
         for name in matched_names
     }
-    return sorted(unique_token_matches, key=len, reverse=True)
+    # Allow a single misspelled surname/forename to resolve only when it has
+    # one unambiguous nearest player token; ambiguous initials/surnames remain
+    # unresolved rather than silently selecting one person.
+    fuzzy_matches: set[str] = set()
+    for word in query_words:
+        if len(word) < 4:
+            continue
+        scores = sorted(
+            (
+                (SequenceMatcher(None, word, token).ratio(), name)
+                for token, token_names in token_matches.items()
+                if len(token_names) == 1
+                for name in token_names
+            ),
+            reverse=True,
+        )
+        if not scores or scores[0][0] < 0.8:
+            continue
+        tied_names = {name for score, name in scores if scores[0][0] - score < 0.025}
+        if len(tied_names) == 1:
+            fuzzy_matches.update(tied_names)
+    return sorted(matched | unique_token_matches | fuzzy_matches, key=len, reverse=True)

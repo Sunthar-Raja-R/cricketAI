@@ -13,6 +13,7 @@ from pathlib import Path
 
 from cricket_assistant.data_store import load_cached_vectors, save_cached_vectors, save_embedding_proof
 from cricket_assistant.player_names import resolve_player_mentions
+from cricket_assistant.question_understanding import normalize_cricket_question, phase_overs
 from cricket_assistant.team_names import TEAM_ABBREVIATIONS, TEAM_ALIASES
 
 import numpy as np
@@ -256,9 +257,11 @@ class RagRetriever:
                  progress_callback: Callable[[int, int], None] | None = None) -> list[_Document]:
         if not self.documents:
             return []
+        query = normalize_cricket_question(query)
         query_tokens = Counter(_tokens(query))
         if not query_tokens:
             return []
+        phase = phase_overs(query)
         scoped_indexes = [index for index, document in enumerate(self.documents) if self._scope(query, document)]
         candidate_indexes = set(scoped_indexes or range(len(self.documents)))
         team_name = self._team_name(query)
@@ -286,6 +289,19 @@ class RagRetriever:
             self._identifier(query, r"\bmatch[_\s-]*id\s*[:#=]?\s*(\d+)\b")
             or self._identifier(query, r"\b(\d{4}-\d{2}-\d{2})\b")
         )
+        has_exact_scope = bool(has_match_scope or innings_number or over)
+        phase_indexes: set[int] = set()
+        if phase:
+            _, phase_start, phase_end = phase
+            for index, document in enumerate(self.documents):
+                if document.source not in {"deliveries", "api_deliveries"}:
+                    continue
+                try:
+                    document_over = int(document.row.get("over", -1))
+                except (TypeError, ValueError):
+                    continue
+                if phase_start <= document_over <= phase_end:
+                    phase_indexes.add(index)
         detail_query = bool(re.search(r"\b(what happened|describe|tell me about|summari[sz]e|ball[ -]?by[ -]?ball)\b", query, re.I))
         structured_detail = bool(detail_query and (over or innings_number or has_match_scope))
         lowest_match_query = bool(
@@ -315,6 +331,8 @@ class RagRetriever:
                 and str(d.row.get("match_id", "")) in match_ids
                 and self._scope(query, d)
             }
+        elif phase:
+            candidate_indexes = phase_indexes
         elif lowest_match_query:
             scorecards = [i for i, d in enumerate(self.documents) if d.source == "match_scorecards"]
             scorecards.sort(
@@ -486,6 +504,11 @@ class RagRetriever:
                 and (document.source == "matches" and _normalized_stage(document.row.get("stage", "")) == playoff_stage.casefold()
                      or str(document.row.get("match_id", "")) in match_ids)
             }
+
+        if has_exact_scope:
+            candidate_indexes.intersection_update(scoped_indexes)
+        if phase:
+            candidate_indexes.intersection_update(phase_indexes)
 
         structured = structured_detail or bool(team_name or player_name or playoff_stage or len(team_names) >= 2) or bool(
             re.search(r"\b(highest|most|top|leading|leader|maximum|lowest|worst|poorest|not good|least successful|best|least|fewest|smallest|minimum)\b", query, re.I)

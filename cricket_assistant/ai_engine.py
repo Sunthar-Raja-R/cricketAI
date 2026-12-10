@@ -17,6 +17,7 @@ from cricket_assistant.team_names import (
     shorten_team_names,
     team_abbreviation,
 )
+from cricket_assistant.question_understanding import normalize_cricket_question, phase_overs
 
 
 class AnalystStageError(RuntimeError):
@@ -408,8 +409,18 @@ def _ground_team_history_summary(answer: str, result: str, team: str) -> str:
     return answer
 
 
-def _stat_leader_request(question: str, *team_frames: pd.DataFrame | None) -> tuple[str, str, str, str | None] | None:
+def _stat_leader_request(
+    question: str, *team_frames: pd.DataFrame | None
+) -> tuple[str, str, str, str | None, tuple[str, int, int] | None] | None:
     """Map common season-stat ranking language to its authoritative SQLite column."""
+    question = normalize_cricket_question(question)
+    if re.search(
+        r"\b(match|scorecard|innings?|over\s*\d|final|semifinal|eliminator)\b"
+        r"|\b20\d{2}-\d{2}-\d{2}\b|\bmatch[_\s-]*id\b",
+        question,
+        re.I,
+    ):
+        return None
     if not re.search(r"\b(most|highest|top|leading|leader|maximum|greatest|best|least|lowest|fewest|smallest|minimum|worst)\b", question, re.I):
         return None
     if re.search(r"\b(each|every|per)\s+team\b|\bteam by team\b", question, re.I):
@@ -425,8 +436,17 @@ def _stat_leader_request(question: str, *team_frames: pd.DataFrame | None) -> tu
     if len(mentioned_teams) > 1:
         return None
     team = mentioned_teams[0] if mentioned_teams else None
-    team_question = bool(re.search(r"\bteams?\b", question, re.I))
-    if re.search(r"\b(catches?|caught)\b", question, re.I):
+    team_question = bool(team) or bool(re.search(r"\bteams?\b", question, re.I))
+    phase = phase_overs(question)
+    if phase and re.search(r"\b(dot balls?|dots?)\b", question, re.I):
+        table, column = "phase_bowlers", "dots"
+    elif phase and re.search(r"\b(wickets?|bowling|bowler|conceded|econom(?:y|ies))\b", question, re.I):
+        metric = "economy" if re.search(r"\beconom(?:y|ies)\b", question, re.I) else "wickets" if re.search(r"\bwickets?\b", question, re.I) else "runs_conceded"
+        table, column = "phase_bowlers", metric
+    elif phase and re.search(r"\b(runs?|scored|batter|batsman|boundar(?:y|ies)|sixes?|fours?)\b", question, re.I):
+        metric = "boundaries" if re.search(r"\bboundar(?:y|ies)\b", question, re.I) else "sixes" if re.search(r"\bsixes?\b", question, re.I) else "fours" if re.search(r"\bfours?\b", question, re.I) else "runs"
+        table, column = "phase_batters", metric
+    elif re.search(r"\b(catches?|caught)\b", question, re.I):
         table, column = "fielding_stats", "catches"
     elif re.search(r"\bstumpings?\b", question, re.I):
         table, column = "fielding_stats", "stumpings"
@@ -434,6 +454,8 @@ def _stat_leader_request(question: str, *team_frames: pd.DataFrame | None) -> tu
         table, column = "fielding_stats", "run_outs"
     elif re.search(r"\bwickets?\b", question, re.I):
         table, column = "bowlers", "wickets"
+    elif re.search(r"\b(dot balls?|dots?)\b", question, re.I):
+        table, column = "delivery_bowlers", "dots"
     elif re.search(r"\beconom(?:y|ies)\b", question, re.I):
         table, column = "bowlers", "economy"
     elif re.search(r"\b(?:bowling\s+)?averages?\b", question, re.I) and re.search(r"\b(bowling|bowler)\b", question, re.I):
@@ -448,16 +470,26 @@ def _stat_leader_request(question: str, *team_frames: pd.DataFrame | None) -> tu
         table, column = "batters_by_team" if team_question and not re.search(r"\b(player|batter|batsman|scorer)\b", question, re.I) else "batters", "sixes"
     elif re.search(r"\bfours?\b", question, re.I):
         table, column = "batters_by_team" if team_question and not re.search(r"\b(player|batter|batsman|scorer)\b", question, re.I) else "batters", "fours"
+    elif re.search(r"\bboundar(?:y|ies)\b", question, re.I):
+        table, column = "batters", "boundaries"
     elif re.search(r"\b(?:hundreds?|centuries|100s?)\b", question, re.I):
         table, column = "batters", "hundreds"
     elif re.search(r"\b(?:fifties|half[ -]?centur(?:y|ies)|50s?)\b", question, re.I):
         table, column = "batters", "fifties"
+    elif team_question and re.search(r"\baverage\s+(?:team\s+)?score\b", question, re.I):
+        table, column = "team_avg_score", "average_score"
     elif re.search(r"\b(?:batting\s+)?averages?\b", question, re.I):
         table, column = "batters", "average"
     elif re.search(r"\bstrike\s+rates?\b", question, re.I):
         table, column = "batters", "strike_rate"
     elif re.search(r"\b(highest\s+score|top\s+score|individual\s+score)\b", question, re.I):
         table, column = "batters", "highest_score"
+    elif re.search(r"\b(highest\s+team\s+score|team\s+score\s+highest)\b", question, re.I):
+        table, column = "innings", "runs"
+    elif team_question and re.search(r"\bwin\s+percentage|winning\s+percentage|win\s+rate\b", question, re.I):
+        table, column = "team_win_percentage", "win_percentage"
+    elif team_question and re.search(r"\b(best\s+team|team\s+played\s+best|team\s+performed\s+best|which\s+team\s+is\s+best)\b", question, re.I):
+        table, column = "team_stats", "points"
     elif re.search(r"\b(runs?|scorer|batter|batsman)\b", question, re.I):
         table, column = ("team_stats", "runs_scored") if team_question and not re.search(r"\b(player|batter|batsman|scorer)\b", question, re.I) else ("batters", "runs")
     elif re.search(r"\b(wins?|won|victories)\b", question, re.I) and team_question:
@@ -472,13 +504,15 @@ def _stat_leader_request(question: str, *team_frames: pd.DataFrame | None) -> tu
         return None
 
     order = "ASC" if re.search(r"\b(lowest|least|fewest|smallest|minimum|worst)\b", question, re.I) else "DESC"
-    if re.search(r"\bbest\b", question, re.I) and table == "bowlers" and column in {"economy", "average", "strike_rate"}:
+    if re.search(r"\bbest\b", question, re.I) and table in {"bowlers", "phase_bowlers"} and column in {"economy", "average", "strike_rate"}:
         order = "ASC"
-    return table, column, order, team
+    return table, column, order, team, phase
 
 
-def _stat_leader_query(request: tuple[str, str, str, str | None]) -> str:
-    table, column, order, team = request
+def _stat_leader_query(
+    request: tuple[str, str, str, str | None, tuple[str, int, int] | None]
+) -> str:
+    table, column, order, team, phase = request
     allowed = {
         "batters": {"runs", "sixes", "fours", "hundreds", "fifties", "average", "strike_rate", "highest_score"},
         "bowlers": {"wickets", "economy", "average", "strike_rate", "five_wicket_hauls", "four_wicket_hauls"},
@@ -486,9 +520,88 @@ def _stat_leader_query(request: tuple[str, str, str, str | None]) -> str:
         "team_stats": {"runs_scored", "wins", "losses", "points", "net_run_rate"},
         "batters_by_team": {"sixes", "fours"},
     }
-    if table not in allowed or column not in allowed[table] or order not in {"ASC", "DESC"}:
+    if order not in {"ASC", "DESC"}:
         return '{"error":"Unsupported ranking request."}'
     safe_team = team.replace("'", "''") if team else None
+
+    source_sql: str | None = None
+    team_column = "team"
+    if table == "batters" and column == "boundaries":
+        source_sql = (
+            "SELECT player,team,CAST(COALESCE(fours,0) AS REAL)+"
+            "CAST(COALESCE(sixes,0) AS REAL) AS boundaries FROM batters"
+        )
+    elif table in {"phase_batters", "phase_bowlers"} and phase:
+        _, start_over, end_over = phase
+        is_batting = table == "phase_batters"
+        team_column = "batting_team" if is_batting else "bowling_team"
+        group_column = "batter" if is_batting else "bowler"
+        if is_batting:
+            expressions = {
+                "runs": "SUM(CAST(batter_runs AS REAL))",
+                "fours": "SUM(CAST(is_four AS REAL))",
+                "sixes": "SUM(CAST(is_six AS REAL))",
+                "boundaries": "SUM(CAST(is_four AS REAL))+SUM(CAST(is_six AS REAL))",
+            }
+        else:
+            legal_balls = "SUM(CASE WHEN COALESCE(CAST(wides AS REAL),0)=0 AND COALESCE(CAST(noballs AS REAL),0)=0 THEN 1 ELSE 0 END)"
+            conceded_runs = (
+                "SUM(CAST(total_runs AS REAL)-COALESCE(CAST(byes AS REAL),0)"
+                "-COALESCE(CAST(legbyes AS REAL),0)-COALESCE(CAST(penalty AS REAL),0))"
+            )
+            expressions = {
+                "dots": "SUM(CASE WHEN CAST(total_runs AS REAL)=0 AND COALESCE(CAST(wides AS REAL),0)=0 AND COALESCE(CAST(noballs AS REAL),0)=0 THEN 1 ELSE 0 END)",
+                "wickets": (
+                    "SUM(CASE WHEN trim(COALESCE(wicket_kind,''))<>'' AND "
+                    "lower(trim(wicket_kind)) NOT IN ('run out','retired hurt','retired out','obstructing the field') "
+                    "THEN 1 ELSE 0 END)"
+                ),
+                "runs_conceded": conceded_runs,
+                "economy": f"CASE WHEN {legal_balls}=0 THEN 0 ELSE ({conceded_runs})*6.0/({legal_balls}) END",
+            }
+        metric_sql = expressions.get(column)
+        if metric_sql is None:
+            return '{"error":"Unsupported ranking request."}'
+        safe_team_filter = f" AND {team_column} = '{safe_team}'" if safe_team else ""
+        source_sql = (
+            f"SELECT {group_column} AS player,{team_column} AS team,{metric_sql} AS {column} "
+            f"FROM deliveries WHERE CAST(over AS INTEGER) BETWEEN {start_over} AND {end_over}"
+            f"{safe_team_filter} GROUP BY {group_column},{team_column}"
+        )
+        team_column = "team"
+    elif table == "delivery_bowlers" and column == "dots":
+        source_sql = (
+            "SELECT bowler AS player,bowling_team AS team,"
+            "SUM(CASE WHEN CAST(total_runs AS REAL)=0 AND COALESCE(CAST(wides AS REAL),0)=0 "
+            "AND COALESCE(CAST(noballs AS REAL),0)=0 THEN 1 ELSE 0 END) AS dots "
+            "FROM deliveries GROUP BY bowler,bowling_team"
+        )
+    elif table == "team_avg_score" and column == "average_score":
+        source_sql = (
+            "SELECT batting_team AS team,AVG(CAST(runs AS REAL)) AS average_score "
+            "FROM innings GROUP BY batting_team"
+        )
+    elif table == "team_win_percentage" and column == "win_percentage":
+        source_sql = (
+            "SELECT team,CASE WHEN CAST(matches_played AS REAL)=0 THEN 0 "
+            "ELSE CAST(wins AS REAL)*100/CAST(matches_played AS REAL) END AS win_percentage "
+            "FROM team_stats"
+        )
+    elif table == "innings" and column == "runs":
+        source_sql = "SELECT batting_team AS team,CAST(runs AS REAL) AS runs FROM innings"
+
+    if source_sql is not None:
+        filters = f" WHERE {team_column} = '{safe_team}'" if safe_team else ""
+        direction = "MIN" if order == "ASC" else "MAX"
+        sql = (
+            f"WITH ranking AS (SELECT * FROM ({source_sql}) AS source{filters}) "
+            f"SELECT * FROM ranking WHERE CAST({column} AS REAL) = "
+            f"(SELECT {direction}(CAST({column} AS REAL)) FROM ranking) ORDER BY {column} {order}"
+        )
+        return execute_readonly_query(sql)
+
+    if table not in allowed or column not in allowed[table]:
+        return '{"error":"Unsupported ranking request."}'
     if table == "batters_by_team":
         filter_sql = f" WHERE team = '{safe_team}'" if safe_team else ""
         sort = "MIN" if order == "ASC" else "MAX"
@@ -506,8 +619,12 @@ def _stat_leader_query(request: tuple[str, str, str, str | None]) -> str:
     return execute_readonly_query(f"SELECT * FROM {table} WHERE {condition} ORDER BY {column} {order}")
 
 
-def _ground_stat_leader_answer(answer: str, result: str, request: tuple[str, str, str, str | None]) -> str:
-    table, column, order, _team = request
+def _ground_stat_leader_answer(
+    answer: str,
+    result: str,
+    request: tuple[str, str, str, str | None, tuple[str, int, int] | None],
+) -> str:
+    table, column, order, _team, _phase = request
     try:
         payload = json.loads(result)
         rows = payload.get("rows", [])
@@ -523,9 +640,14 @@ def _ground_stat_leader_answer(answer: str, result: str, request: tuple[str, str
         "highest_score": "highest score", "hundreds": "hundreds", "fifties": "fifties",
         "five_wicket_hauls": "five-wicket hauls", "four_wicket_hauls": "four-wicket hauls",
         "wins": "wins", "losses": "losses", "points": "points", "net_run_rate": "net run rate",
+        "boundaries": "boundaries", "dots": "dot balls", "runs_conceded": "runs conceded",
+        "average_score": "average score", "win_percentage": "win percentage",
     }
     label = metric_labels.get(column, column.replace("_", " "))
-    entity_column = "team" if table in {"team_stats", "batters_by_team"} else "player" if "player" in rows[0] else "bowler"
+    entity_column = (
+        "player" if "player" in rows[0] else "team" if "team" in rows[0]
+        else "bowler"
+    )
     value = str(rows[0].get(column, ""))
     entities = [str(row.get(entity_column, "")) for row in rows]
 

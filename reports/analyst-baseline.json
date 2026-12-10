@@ -1,0 +1,144 @@
+{
+  "database": "boundary.sqlite3",
+  "mode": "live_ollama",
+  "model": "qwen3:4b",
+  "summary": {
+    "total": 3,
+    "passed": 2,
+    "failed": 1,
+    "unavailable": 0
+  },
+  "cases": [
+    {
+      "category": "batter",
+      "question": "Who scored the most runs in IPL 2026?",
+      "expected_intent": "batter_ranking",
+      "actual_route": "stat_leader:batters.runs",
+      "expected_sources": [
+        "batters"
+      ],
+      "expected_rows": [
+        {
+          "player": "V Suryavanshi",
+          "team": "Rajasthan Royals",
+          "runs": "776"
+        }
+      ],
+      "gold_sql": "SELECT player,team,runs FROM batters ORDER BY CAST(runs AS REAL) DESC LIMIT 1",
+      "status": "pass",
+      "actual_response": "V Suryavanshi scored the most runs in IPL 2026 with 776 runs.",
+      "mode": "Ollama · IPL 2026 · qwen3:4b · 56.3s",
+      "elapsed_seconds": 56.3,
+      "retrieved_vector_sources": [
+        "batters"
+      ],
+      "executed_sql": [
+        "SELECT * FROM batters WHERE CAST(runs AS REAL) = (SELECT MAX(CAST(runs AS REAL)) FROM batters) ORDER BY runs DESC"
+      ],
+      "sql_sources": [
+        "batters"
+      ],
+      "checks": {
+        "relevance": true,
+        "required_facts": true,
+        "missing_required_fields": [],
+        "unsupported_names": [],
+        "readable": true
+      },
+      "intent_identified_by_deterministic_route": true,
+      "expected_entities": [
+        "V Suryavanshi"
+      ],
+      "expected_entities_present": true,
+      "expected_source_retrieved": true
+    },
+    {
+      "category": "batter",
+      "question": "Who scored the most runs in powerplay?",
+      "expected_intent": "phase_batting_ranking",
+      "actual_route": "stat_leader:batters.runs",
+      "expected_sources": [
+        "deliveries"
+      ],
+      "expected_rows": [
+        {
+          "player": "V Suryavanshi",
+          "team": "Rajasthan Royals",
+          "runs": 521.0
+        }
+      ],
+      "gold_sql": "SELECT batter AS player,batting_team AS team,SUM(CAST(batter_runs AS REAL)) AS runs FROM deliveries WHERE CAST(over AS INTEGER)<6 GROUP BY batter,batting_team ORDER BY runs DESC LIMIT 1",
+      "status": "fail",
+      "actual_response": "Vaibhav Suryavanshi (RR) led runs with 776.",
+      "mode": "Ollama · IPL 2026 · qwen3:4b · 46.7s",
+      "elapsed_seconds": 46.71,
+      "retrieved_vector_sources": [
+        "batters"
+      ],
+      "executed_sql": [
+        "SELECT * FROM batters WHERE CAST(runs AS REAL) = (SELECT MAX(CAST(runs AS REAL)) FROM batters) ORDER BY runs DESC"
+      ],
+      "sql_sources": [
+        "batters"
+      ],
+      "checks": {
+        "relevance": true,
+        "required_facts": false,
+        "missing_required_fields": [
+          "runs"
+        ],
+        "unsupported_names": [],
+        "readable": true
+      },
+      "intent_identified_by_deterministic_route": true,
+      "expected_entities": [
+        "V Suryavanshi"
+      ],
+      "expected_entities_present": true,
+      "expected_source_retrieved": false
+    },
+    {
+      "category": "bowler",
+      "question": "Who took the most wickets?",
+      "expected_intent": "bowler_ranking",
+      "actual_route": "stat_leader:bowlers.wickets",
+      "expected_sources": [
+        "bowlers"
+      ],
+      "expected_rows": [
+        {
+          "bowler": "K Rabada",
+          "wickets": "29",
+          "team": "Gujarat Titans"
+        }
+      ],
+      "gold_sql": "SELECT bowler,wickets,team FROM bowlers ORDER BY CAST(wickets AS REAL) DESC LIMIT 1",
+      "status": "pass",
+      "actual_response": "K Rabada from Gujarat Titans took the most wickets with 29 in the IPL 2026 season.",
+      "mode": "Ollama · IPL 2026 · qwen3:4b · 53.3s",
+      "elapsed_seconds": 53.32,
+      "retrieved_vector_sources": [
+        "bowlers"
+      ],
+      "executed_sql": [
+        "SELECT * FROM bowlers WHERE CAST(wickets AS REAL) = (SELECT MAX(CAST(wickets AS REAL)) FROM bowlers) ORDER BY wickets DESC"
+      ],
+      "sql_sources": [
+        "bowlers"
+      ],
+      "checks": {
+        "relevance": true,
+        "required_facts": true,
+        "missing_required_fields": [],
+        "unsupported_names": [],
+        "readable": true
+      },
+      "intent_identified_by_deterministic_route": true,
+      "expected_entities": [
+        "K Rabada"
+      ],
+      "expected_entities_present": true,
+      "expected_source_retrieved": true
+    }
+  ]
+}
