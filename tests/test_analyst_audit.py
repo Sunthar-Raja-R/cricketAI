@@ -14,9 +14,12 @@ from cricket_assistant.ai_engine import (
     _known_unavailable_data_response,
     _match_summary_date,
     _match_summary_query,
+    _playoff_stage_query,
+    _playoff_stage_request,
     _player_comparison_queries,
     _player_comparison_request,
     _render_match_summary,
+    _render_playoff_match,
     _render_player_comparison,
     _render_team_roster,
     _render_team_comparison,
@@ -241,6 +244,45 @@ class AnalystAuditTests(unittest.TestCase):
         self.assertIn("Lucknow Super Giants won by 7 wickets", answer)
         self.assertIn("Chennai Super Kings 187/5 (20.0 overs)", answer)
         self.assertIn("Lucknow Super Giants 188/3 (16.4 overs)", answer)
+
+    def test_playoff_final_request_uses_exact_final_and_scorecard(self) -> None:
+        question = "tell me about match statistics of Playoffs-final match of ipl2026"
+        stage = _playoff_stage_request(question, self.frames["matches"])
+        self.assertEqual(stage, "Final")
+
+        result = _playoff_stage_query(stage)
+        answer = _render_playoff_match(result, stage)
+        self.assertIn("2026-05-31", answer)
+        self.assertIn("Gujarat Titans vs Royal Challengers Bengaluru", answer)
+        self.assertIn("Royal Challengers Bengaluru won by 5 wickets", answer)
+        self.assertNotIn("Mumbai Indians", answer)
+        self.assertNotIn("Chennai Super Kings", answer)
+
+        class StubClient:
+            model = "test-model"
+            embedding_model = "test-embedding"
+
+        with (
+            patch("cricket_assistant.ai_engine.OllamaClient", return_value=StubClient()),
+            patch("cricket_assistant.ai_engine._context_prompt", return_value="retrieved evidence"),
+        ):
+            actual_answer, _ = answer_question(
+                question,
+                self.frames["matches"],
+                self.frames["batters"],
+                self.frames["bowlers"],
+                innings=self.frames["innings"],
+                fielding=self.frames["fielding_stats"],
+                teams=self.frames["team_stats"],
+                match_batting=self.frames["match_batting"],
+                match_bowling=self.frames["match_bowling"],
+            )
+        self.assertIn("Gujarat Titans vs Royal Challengers Bengaluru", actual_answer)
+        self.assertIn("2026-05-31", actual_answer)
+        self.assertIn("Royal Challengers Bengaluru won by 5 wickets", actual_answer)
+        self.assertIn("### Batting scorecard", actual_answer)
+        self.assertNotIn("Mumbai Indians", actual_answer)
+        self.assertNotIn("Chennai Super Kings", actual_answer)
 
     def test_known_unavailable_data_is_reported_without_model_lookup(self) -> None:
         question = "What was the exact pitch moisture before the match on 2026-05-15?"

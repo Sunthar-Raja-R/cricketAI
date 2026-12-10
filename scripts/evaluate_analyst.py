@@ -86,6 +86,35 @@ LIVE_CASES = [
         "required": ["date", "team", "opponent", "result"],
     },
     {
+        "category": "match", "intent": "playoff_match", "source": "matches",
+        "question": "tell me about match statistics of Playoffs-final match of ipl2026",
+        "gold_sql": """
+            WITH final_match AS (
+                SELECT match_id,date,stage,team,opponent,venue,result,player_of_match
+                FROM matches
+                WHERE lower(trim(stage)) IN ('final','playoffs - final','playoffs: final','playoffs-final')
+            ),
+            batting_rows AS (
+                SELECT f.date,f.stage,f.team,f.opponent,f.venue,f.result,f.player_of_match,
+                       i.runs,i.wickets,b.player,NULL AS bowler
+                FROM final_match f
+                JOIN innings i ON i.match_id=f.match_id
+                LEFT JOIN match_batting b
+                  ON b.match_id=i.match_id AND CAST(b.innings AS INTEGER)=CAST(i.innings AS INTEGER)
+            ),
+            bowling_rows AS (
+                SELECT f.date,f.stage,f.team,f.opponent,f.venue,f.result,f.player_of_match,
+                       i.runs,i.wickets,NULL AS player,b.bowler
+                FROM final_match f
+                JOIN innings i ON i.match_id=f.match_id
+                LEFT JOIN match_bowling b
+                  ON b.match_id=i.match_id AND CAST(b.innings AS INTEGER)=CAST(i.innings AS INTEGER)
+            )
+            SELECT * FROM batting_rows UNION ALL SELECT * FROM bowling_rows
+        """,
+        "required": ["date", "team", "opponent", "result", "runs", "wickets"],
+    },
+    {
         "category": "unavailable", "intent": "unavailable_data", "source": "",
         "question": "What was the exact pitch moisture before the match on 2026-05-15?",
         "gold_sql": "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%pitch%'",
@@ -132,6 +161,8 @@ def _route(question: str, frames: dict[str, object]) -> str:
         return "team_comparison"
     if ai_engine._match_summary_date(question):
         return "match_summary"
+    if ai_engine._playoff_stage_request(question, frames["matches"]):
+        return "playoff_match"
     if ai_engine._team_season_summary_request(question, frames["matches"], player):
         return "team_season_summary"
     if player:
@@ -178,7 +209,7 @@ def _answer_checks(answer: str, case: dict, rows: list[dict[str, object]]) -> di
     missing = []
     for field in check_fields:
         values = {str(row.get(field, "")).strip() for row in rows if row.get(field) is not None}
-        if field in {"player", "bowler", "team", "date", "result"}:
+        if field in {"player", "bowler", "team", "opponent", "date", "result"}:
             if values and not all(_contains_entity(answer, value) for value in values):
                 missing.append(field)
         elif field in {"runs", "wickets", "catches", "matches_played", "wins", "losses", "average", "strike_rate"}:

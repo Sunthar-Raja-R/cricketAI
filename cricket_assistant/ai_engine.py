@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 import pandas as pd
 
-from cricket_assistant.rag_retriever import RagRetriever
+from cricket_assistant.rag_retriever import RagRetriever, _normalized_stage
 from cricket_assistant.ollama_client import OllamaClient
 from cricket_assistant.player_names import PLAYER_DISPLAY_NAMES, resolve_player_mentions
 from cricket_assistant.sql_agent import execute_readonly_query, get_database_schema
@@ -358,6 +358,53 @@ def _match_summary_date(question: str) -> str | None:
         return None
     match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", normalize_cricket_question(question))
     return match.group(1) if match else None
+
+
+def _playoff_stage_request(question: str, matches: pd.DataFrame) -> str | None:
+    stage = RagRetriever._playoff_stage(question)
+    if not stage or not re.search(
+        r"\b(match|playoffs?|statistics?|stats?|scorecard|score|results?|happened)\b",
+        question,
+        re.I,
+    ):
+        return None
+    available_stages = {
+        _normalized_stage(value)
+        for value in matches.get("stage", pd.Series(dtype=str)).dropna()
+    }
+    return stage if stage.casefold() in available_stages else None
+
+
+def _playoff_stage_query(stage: str) -> str:
+    stage_aliases = {
+        stage.casefold(),
+        f"playoffs - {stage}".casefold(),
+        f"playoffs: {stage}".casefold(),
+        f"playoffs-{stage}".casefold(),
+    }
+    safe_stages = ", ".join("'" + value.replace("'", "''") + "'" for value in sorted(stage_aliases))
+    return execute_readonly_query(
+        "SELECT m.match_id,m.date,m.stage,m.team,m.opponent,m.venue,m.result,m.player_of_match,"
+        "i.innings,i.batting_team,i.runs,i.wickets,i.overs "
+        "FROM matches AS m LEFT JOIN innings AS i ON i.match_id=m.match_id "
+        f"WHERE lower(trim(m.stage)) IN ({safe_stages}) ORDER BY m.date,CAST(i.innings AS INTEGER)"
+    )
+
+
+def _render_playoff_match(result: str, stage: str) -> str:
+    try:
+        payload = json.loads(result)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("The playoff match query returned invalid JSON.") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError("The playoff match query returned an invalid result.")
+    if payload.get("error"):
+        raise RuntimeError(f"Could not retrieve playoff match records: {payload['error']}")
+    rows = payload.get("rows", [])
+    dates = sorted({str(row.get("date", "")) for row in rows if row.get("date")})
+    if not dates:
+        return f"No IPL 2026 playoff match was found for {stage}."
+    return _render_match_summary(result, dates[0])
 
 
 def _match_summary_query(date: str) -> str:
@@ -1244,6 +1291,7 @@ def answer_question(
         )
         team_comparison_teams = _team_comparison_request(question, teams)
         match_summary_date = _match_summary_date(question)
+        playoff_stage = _playoff_stage_request(question, matches)
         resolved_player = _player_for_question(
             question,
             (batters, ("player",)),
@@ -1286,6 +1334,9 @@ Conversation for resolving follow-up references only:
             planner_message = {"content": "NO_SQL"}
         elif match_summary_date:
             sql_results = [_match_summary_query(match_summary_date)]
+            planner_message = {"content": "NO_SQL"}
+        elif playoff_stage:
+            sql_results = [_playoff_stage_query(playoff_stage)]
             planner_message = {"content": "NO_SQL"}
         elif team_season_summary_team:
             sql_results = [_team_season_summary_query(team_season_summary_team)]
@@ -1356,6 +1407,9 @@ Conversation for resolving follow-up references only:
             result_context = _render_team_comparison(sql_results[0], team_comparison_teams)
         elif match_summary_date and sql_results:
             result_context = _render_match_summary(sql_results[0], match_summary_date)
+        elif playoff_stage and sql_results:
+            result_context = _render_playoff_match(sql_results[0], playoff_stage)
+            expansion_sources = sql_results
         elif team_season_summary_team and sql_results:
             summary = _render_team_season_summary(
                 sql_results[0], team_season_summary_team
@@ -1405,6 +1459,8 @@ Use retrieved evidence for cricket context. If database lookup results contain r
             response_text = _render_team_comparison(sql_results[0], team_comparison_teams)
         elif match_summary_date and sql_results:
             response_text = _render_match_summary(sql_results[0], match_summary_date)
+        elif playoff_stage and sql_results:
+            response_text = _render_playoff_match(sql_results[0], playoff_stage)
         else:
             response = client.chat(
                 messages=[
