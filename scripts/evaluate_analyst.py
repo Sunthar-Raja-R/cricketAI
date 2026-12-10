@@ -113,8 +113,25 @@ def _route(question: str, frames: dict[str, object]) -> str:
         (frames["match_batting"], ("player",)),
         (frames["match_bowling"], ("bowler",)),
     )
+    if ai_engine._known_unavailable_data_response(question):
+        return "unavailable_data"
     if ai_engine._team_match_history_request(question, frames["matches"]):
         return "team_match_history"
+    if ai_engine._team_roster_request(question, frames["matches"]):
+        return "team_roster"
+    if ai_engine._player_comparison_request(
+        question,
+        (frames["batters"], ("player",)),
+        (frames["bowlers"], ("bowler",)),
+        (frames["fielding_stats"], ("player",)),
+        (frames["match_batting"], ("player",)),
+        (frames["match_bowling"], ("bowler",)),
+    ):
+        return "player_comparison"
+    if ai_engine._team_comparison_request(question, frames["team_stats"]):
+        return "team_comparison"
+    if ai_engine._match_summary_date(question):
+        return "match_summary"
     if ai_engine._team_season_summary_request(question, frames["matches"], player):
         return "team_season_summary"
     if player:
@@ -152,7 +169,7 @@ def _contains_value(answer: str, value: object) -> bool:
 def _answer_checks(answer: str, case: dict, rows: list[dict[str, object]]) -> dict[str, object]:
     if not rows:
         return {
-            "relevance": bool(re.search(r"not available|not present|does not contain|cannot determine|no records", answer, re.I)),
+            "relevance": bool(re.search(r"not available|not present|does not contain|cannot determine|no records|no information", answer, re.I)),
             "required_facts": True,
             "unsupported_names": [],
             "readable": bool(answer.strip()) and len(answer) < 5000,
@@ -173,7 +190,11 @@ def _answer_checks(answer: str, case: dict, rows: list[dict[str, object]]) -> di
     with sqlite3.connect(f"{DB_FILE.resolve().as_uri()}?mode=ro", uri=True) as connection:
         for table, column in (("batters", "player"), ("bowlers", "bowler"), ("fielding_stats", "player")):
             all_names.update(row[0] for row in connection.execute(f'SELECT DISTINCT "{column}" FROM "{table}"'))
-    allowed = {str(row.get(field, "")) for row in rows for field in ("player", "bowler")}
+    allowed = {
+        str(row.get(field, ""))
+        for row in rows
+        for field in ("player", "bowler", "player_of_match")
+    }
     unsupported = [name for name in sorted(all_names) if name not in allowed and re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", answer, re.I)]
     return {
         "relevance": bool(answer.strip()),

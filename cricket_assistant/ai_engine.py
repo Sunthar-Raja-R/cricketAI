@@ -268,14 +268,160 @@ def _team_match_history_request(question: str, matches: pd.DataFrame) -> str | N
     return mentioned[0] if len(mentioned) == 1 else None
 
 
+def _team_roster_request(question: str, matches: pd.DataFrame) -> str | None:
+    """Identify explicit requests to list a team's recorded season participants."""
+    has_player_list = bool(
+        re.search(r"\b(players?|squad|roster|team members|playing xi|line[ -]?up)\b", question, re.I)
+        and re.search(r"\b(list|show|name|give|all|every|who are)\b", question, re.I)
+    )
+    if not has_player_list:
+        return None
+    teams = {
+        str(value).strip()
+        for column in ("team", "opponent")
+        if column in matches.columns
+        for value in matches[column].dropna().unique()
+    }
+    mentioned = [team for team in teams if RagRetriever._team_mentioned(question, team)]
+    return mentioned[0] if len(mentioned) == 1 else None
+
+
+def _known_unavailable_data_response(question: str) -> str | None:
+    text = question.casefold()
+    if re.search(r"\b(pitch|moisture)\b", text):
+        return (
+            "Pitch measurements, including moisture, are not available in the IPL 2026 dataset; "
+            "it contains match, innings, delivery, and player records, but no pitch-condition data."
+        )
+    if re.search(r"\bdrs\b|\bball[ -]?tracking\b", text):
+        return "Ball-tracking and DRS probability data are not available in the IPL 2026 dataset."
+    if re.search(r"\b(official|contracted)\b.*\b(squad|roster|players)\b", text):
+        return (
+            "The IPL 2026 dataset does not contain official contracted-squad lists; "
+            "it can list players with recorded match contributions for a team."
+        )
+    return None
+
+
+def _team_comparison_request(
+    question: str, teams: pd.DataFrame | None
+) -> list[str] | None:
+    if teams is None or "team" not in teams.columns or not re.search(
+        r"\b(compare|comparison|versus|vs\.?|against|between)\b", question, re.I
+    ):
+        return None
+    known_teams = {str(value).strip() for value in teams["team"].dropna()}
+    mentioned = [
+        team for team in known_teams
+        if RagRetriever._team_mentioned(question, team)
+    ]
+    return sorted(mentioned) if len(mentioned) == 2 else None
+
+
+def _team_comparison_query(teams: list[str]) -> str:
+    safe_teams = ", ".join("'" + team.replace("'", "''") + "'" for team in teams)
+    return execute_readonly_query(
+        "SELECT team,matches_played,wins,losses,ties,no_results,points,runs_scored,net_run_rate "
+        f"FROM team_stats WHERE team IN ({safe_teams}) ORDER BY team"
+    )
+
+
+def _render_team_comparison(result: str, teams: list[str]) -> str:
+    try:
+        payload = json.loads(result)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("The team comparison query returned invalid JSON.") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError("The team comparison query returned an invalid result.")
+    if payload.get("error"):
+        raise RuntimeError(f"Could not retrieve team comparison records: {payload['error']}")
+    rows = payload.get("rows", [])
+    if len(rows) != len(teams):
+        found = ", ".join(str(row.get("team", "")) for row in rows) or "none"
+        return f"Could not compare all requested teams; records were found for: {found}."
+    summaries = [
+        (
+            f"{row['team']}: {row['matches_played']} matches, {row['wins']} wins, "
+            f"{row['losses']} losses, {row['ties']} ties, {row['no_results']} no-results, "
+            f"{row['points']} points, {row['runs_scored']} runs scored, "
+            f"net run rate {row['net_run_rate']}"
+        )
+        for row in rows
+    ]
+    return "; ".join(summaries) + "."
+
+
+def _match_summary_date(question: str) -> str | None:
+    if re.search(r"\b(scorecard|innings|full\s+(?:match\s+)?(?:stats|statistics))\b", question, re.I):
+        return None
+    if not re.search(r"\b(match|game|happened|result|score)\b", question, re.I):
+        return None
+    match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", normalize_cricket_question(question))
+    return match.group(1) if match else None
+
+
+def _match_summary_query(date: str) -> str:
+    return execute_readonly_query(
+        "SELECT m.match_id,m.date,m.stage,m.team,m.opponent,m.venue,m.result,m.player_of_match,"
+        "i.innings,i.batting_team,i.runs,i.wickets,i.overs "
+        "FROM matches AS m LEFT JOIN innings AS i ON i.match_id=m.match_id "
+        f"WHERE m.date='{date}' ORDER BY CAST(i.innings AS INTEGER)"
+    )
+
+
+def _render_match_summary(result: str, date: str) -> str:
+    try:
+        payload = json.loads(result)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("The match summary query returned invalid JSON.") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError("The match summary query returned an invalid result.")
+    if payload.get("error"):
+        raise RuntimeError(f"Could not retrieve match records: {payload['error']}")
+    matches_by_id: dict[str, dict[str, object]] = {}
+    for row in payload.get("rows", []):
+        match_id = str(row.get("match_id", ""))
+        if not match_id:
+            continue
+        match = matches_by_id.setdefault(match_id, {**row, "scores": []})
+        if row.get("batting_team"):
+            match["scores"].append(
+                f"{row['batting_team']} {row.get('runs', '-')}/{row.get('wickets', '-')} "
+                f"({row.get('overs', '-')} overs)"
+            )
+    if not matches_by_id:
+        return f"No IPL 2026 match record was found for {date}."
+
+    summaries = []
+    for match in matches_by_id.values():
+        teams = f"{match.get('team', 'Unknown team')} vs {match.get('opponent', 'Unknown opponent')}"
+        stage = f" ({match['stage']})" if match.get("stage") else ""
+        venue = f" at {match['venue']}" if match.get("venue") else ""
+        result_text = f"{match['result']}." if match.get("result") else "No result is recorded."
+        player = str(match.get("player_of_match") or "").strip()
+        player_text = (
+            f" Player of the Match: {PLAYER_DISPLAY_NAMES.get(player, player)}."
+            if player else ""
+        )
+        scores = "; ".join(match["scores"])
+        score_text = f" Innings: {scores}." if scores else ""
+        summaries.append(
+            f"On {date}, {teams}{stage}{venue}. {result_text}{player_text}{score_text}"
+        )
+    return " ".join(summaries)
+
+
 def _team_season_summary_request(
     question: str, matches: pd.DataFrame, resolved_player: str | None = None
 ) -> str | None:
     """Route broad team overview questions to the authoritative season table."""
     if resolved_player:
         return None
+    if _team_roster_request(question, matches):
+        return None
     if re.search(
-        r"\b(player|batter|batsman|bowler|fielder|catches|stumpings|run[ -]?outs?|"
+        r"\b(players?|batter|batsman|bowler|fielder|squad|roster|team members|"
+        r"catches|stumpings|run[ -]?outs?|"
         r"innings?|over|scorecard|versus|vs\.?)\b|\b20\d{2}-\d{2}-\d{2}\b",
         question,
         re.I,
@@ -301,6 +447,46 @@ def _team_season_summary_query(team: str) -> str:
     return execute_readonly_query(
         "SELECT * FROM team_stats "
         f"WHERE team = '{safe_team}' COLLATE NOCASE"
+    )
+
+
+def _team_roster_query(team: str) -> str:
+    safe_team = team.replace("'", "''")
+    return execute_readonly_query(
+        "SELECT player FROM ("
+        "SELECT player FROM batters "
+        f"WHERE team = '{safe_team}' COLLATE NOCASE "
+        "UNION SELECT bowler AS player FROM bowlers "
+        f"WHERE team = '{safe_team}' COLLATE NOCASE "
+        "UNION SELECT player FROM fielding_stats "
+        f"WHERE team = '{safe_team}' COLLATE NOCASE"
+        ") WHERE trim(COALESCE(player,''))<>'' ORDER BY player COLLATE NOCASE"
+    )
+
+
+def _render_team_roster(result: str, team: str) -> str:
+    try:
+        payload = json.loads(result)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("The team player-list query returned invalid JSON.") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError("The team player-list query returned an invalid result.")
+    if payload.get("error"):
+        raise RuntimeError(f"Could not retrieve team player records: {payload['error']}")
+    players = sorted(
+        {
+            PLAYER_DISPLAY_NAMES.get(str(row.get("player", "")).strip(), str(row.get("player", "")).strip())
+            for row in payload.get("rows", [])
+            if str(row.get("player", "")).strip()
+        },
+        key=str.casefold,
+    )
+    label = team_abbreviation(team)
+    if not players:
+        return f"No IPL 2026 batting, bowling, or fielding records were found for {label}."
+    return (
+        f"IPL 2026 participants with batting, bowling, or fielding records for {label}: "
+        f"{', '.join(players)}. This is not a full official contracted-squad list."
     )
 
 
@@ -659,7 +845,6 @@ def _ground_stat_leader_answer(
     metric_present = bool(re.search(rf"\b{re.escape(label)}\b", answer, re.I))
     teams_present = all(
         re.search(rf"(?<![\w]){re.escape(str(row.get('team', '')))}(?![\w])", answer, re.I)
-        or re.search(rf"(?<![\w]){re.escape(team_abbreviation(row.get('team', '')))}(?![\w])", answer, re.I)
         for row in rows if table == "fielding_stats" and row.get("team")
     )
     if all(mentioned(entity) for entity in entities) and teams_present and value and re.search(rf"(?<![\w.]){re.escape(value)}(?![\w.])", answer) and metric_present:
@@ -669,7 +854,10 @@ def _ground_stat_leader_answer(
         names = [team_abbreviation(entity) for entity in entities]
     else:
         names = [PLAYER_DISPLAY_NAMES.get(entity, entity) for entity in entities]
-        names = [f"{name} ({team_abbreviation(row.get('team', ''))})" if row.get("team") else name for name, row in zip(names, rows)]
+        if table == "fielding_stats":
+            names = [f"{name} ({row['team']})" if row.get("team") else name for name, row in zip(names, rows)]
+        else:
+            names = [f"{name} ({team_abbreviation(row.get('team', ''))})" if row.get("team") else name for name, row in zip(names, rows)]
     direction = "led" if order == "DESC" else "had the lowest"
     if len(names) == 1:
         verb = "led" if order == "DESC" else "had the lowest"
@@ -707,6 +895,121 @@ def _player_profile_queries(player: str) -> list[str]:
         execute_readonly_query(f"SELECT * FROM {table} WHERE {column} = '{safe_player}' COLLATE NOCASE")
         for table, column in queries
     ]
+
+
+def _player_comparison_request(
+    question: str,
+    *frames: tuple[pd.DataFrame | None, tuple[str, ...]],
+) -> tuple[list[str], list[str]] | None:
+    if not re.search(r"\b(compare|comparison|versus|vs\.?|between|against|head[ -]to[ -]head)\b", question, re.I):
+        return None
+    candidates: set[str] = set()
+    for frame, columns in frames:
+        if frame is None:
+            continue
+        for column in columns:
+            if column in frame.columns:
+                candidates.update(str(value).strip() for value in frame[column].dropna() if str(value).strip())
+    players = resolve_player_mentions(question, candidates)
+    if len(players) != 2:
+        return None
+    if re.search(r"\b(batting|batters?|batsmen|batsman)\b", question, re.I):
+        sources = ["batters"]
+    elif re.search(r"\b(bowling|bowlers?)\b", question, re.I):
+        sources = ["bowlers"]
+    elif re.search(r"\b(fielding|fielders?)\b", question, re.I):
+        sources = ["fielding_stats"]
+    else:
+        sources = ["batters", "bowlers", "fielding_stats"]
+    return players, sources
+
+
+def _player_comparison_queries(players: list[str], sources: list[str]) -> list[str]:
+    tables = {
+        "batters": ("player",),
+        "bowlers": ("bowler",),
+        "fielding_stats": ("player",),
+    }
+    quoted_players = ", ".join("'" + player.replace("'", "''") + "'" for player in players)
+    queries = []
+    for source in sources:
+        column = tables[source][0]
+        queries.append(
+            execute_readonly_query(
+                f"SELECT * FROM {source} WHERE {column} IN ({quoted_players}) "
+                f"ORDER BY {column} COLLATE NOCASE"
+            )
+        )
+    return queries
+
+
+def _render_player_comparison(
+    results: list[str], players: list[str], sources: list[str]
+) -> str:
+    source_details = {
+        "batters": (
+            "batting",
+            "player",
+            ("matches", "matches"), ("runs", "runs"), ("average", "average"),
+            ("strike_rate", "strike rate"), ("highest_score", "highest score"),
+            ("fours", "fours"), ("sixes", "sixes"),
+        ),
+        "bowlers": (
+            "bowling",
+            "bowler",
+            ("matches", "matches"), ("wickets", "wickets"),
+            ("economy", "economy"), ("average", "bowling average"),
+            ("strike_rate", "bowling strike rate"),
+        ),
+        "fielding_stats": (
+            "fielding",
+            "player",
+            ("catches", "catches"), ("stumpings", "stumpings"), ("run_outs", "run-outs"),
+        ),
+    }
+    records: dict[str, dict[str, dict[str, object]]] = {player: {} for player in players}
+    for source, result in zip(sources, results):
+        try:
+            payload = json.loads(result)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("The player comparison query returned invalid JSON.") from error
+        if not isinstance(payload, dict):
+            raise RuntimeError("The player comparison query returned an invalid result.")
+        if payload.get("error"):
+            raise RuntimeError(f"Could not retrieve player comparison records: {payload['error']}")
+        role, player_column, *_ = source_details[source]
+        for row in payload.get("rows", []):
+            player = str(row.get(player_column, ""))
+            if player in records:
+                records[player][role] = row
+
+    summaries = []
+    for player in players:
+        display_name = PLAYER_DISPLAY_NAMES.get(player, player)
+        roles = []
+        for source in sources:
+            role, _player_column, *fields = source_details[source]
+            row = records[player].get(role)
+            if row:
+                values = []
+                for column, label in fields:
+                    value = row.get(column)
+                    if value in (None, ""):
+                        continue
+                    values.append(
+                        f"{value} {label}"
+                        if label in {"matches", "runs", "wickets", "fours", "sixes", "catches", "stumpings", "run-outs"}
+                        else f"{label} {value}"
+                    )
+                team = str(row.get("team") or "").strip()
+                roles.append(
+                    f"{role} ({team}): {', '.join(values)}"
+                    if team else f"{role}: {', '.join(values)}"
+                )
+            else:
+                roles.append(f"no recorded {role} statistics")
+        summaries.append(f"{display_name}: {'; '.join(roles)}")
+    return "Player comparison: " + " | ".join(summaries) + "."
 
 
 def _ground_player_profile_answer(answer: str, results: list[str], player: str, question: str) -> str:
@@ -909,6 +1212,9 @@ def answer_question(
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> tuple[str, str]:
     started_at = time.perf_counter()
+    unavailable_response = _known_unavailable_data_response(question)
+    if unavailable_response:
+        return unavailable_response, "IPL 2026 data coverage"
     client = OllamaClient()
     try:
         prompt = _context_prompt(
@@ -927,6 +1233,17 @@ def answer_question(
         recent = _recent_turns(history)
         team_history_team = _team_match_history_request(question, matches)
         stat_leader_request = _stat_leader_request(question, batters, bowlers, fielding, teams)
+        team_roster_team = _team_roster_request(question, matches)
+        player_comparison_request = _player_comparison_request(
+            question,
+            (batters, ("player",)),
+            (bowlers, ("bowler",)),
+            (fielding, ("player",)),
+            (match_batting, ("player",)),
+            (match_bowling, ("bowler",)),
+        )
+        team_comparison_teams = _team_comparison_request(question, teams)
+        match_summary_date = _match_summary_date(question)
         resolved_player = _player_for_question(
             question,
             (batters, ("player",)),
@@ -957,6 +1274,18 @@ Conversation for resolving follow-up references only:
             # planning problem. Still use the vector evidence above, then
             # retrieve every exact fixture row without relying on model SQL.
             sql_results = [_team_match_history_query(team_history_team)]
+            planner_message = {"content": "NO_SQL"}
+        elif team_roster_team:
+            sql_results = [_team_roster_query(team_roster_team)]
+            planner_message = {"content": "NO_SQL"}
+        elif player_comparison_request:
+            sql_results = _player_comparison_queries(*player_comparison_request)
+            planner_message = {"content": "NO_SQL"}
+        elif team_comparison_teams:
+            sql_results = [_team_comparison_query(team_comparison_teams)]
+            planner_message = {"content": "NO_SQL"}
+        elif match_summary_date:
+            sql_results = [_match_summary_query(match_summary_date)]
             planner_message = {"content": "NO_SQL"}
         elif team_season_summary_team:
             sql_results = [_team_season_summary_query(team_season_summary_team)]
@@ -1006,7 +1335,7 @@ Conversation for resolving follow-up references only:
                 sql_results.append(execute_readonly_query(candidate_sql))
                 result_context = "\n".join(sql_results)
 
-        match_detail_request = bool(re.search(
+        match_detail_request = not match_summary_date and bool(re.search(
             r"\b(matches?|scorecard|innings|final|semifinal|eliminator)\b|full\s+(?:match\s+)?(?:stats|statistics)",
             f"{question}\n{recent}",
             re.I,
@@ -1017,6 +1346,16 @@ Conversation for resolving follow-up references only:
             scorecard_markdown = _render_team_match_history(sql_results[0], team_history_team)
             if scorecard_markdown:
                 result_context = scorecard_markdown
+        elif team_roster_team and sql_results:
+            result_context = _render_team_roster(sql_results[0], team_roster_team)
+        elif player_comparison_request and sql_results:
+            result_context = _render_player_comparison(
+                sql_results, *player_comparison_request
+            )
+        elif team_comparison_teams and sql_results:
+            result_context = _render_team_comparison(sql_results[0], team_comparison_teams)
+        elif match_summary_date and sql_results:
+            result_context = _render_match_summary(sql_results[0], match_summary_date)
         elif team_season_summary_team and sql_results:
             summary = _render_team_season_summary(
                 sql_results[0], team_season_summary_team
@@ -1056,43 +1395,54 @@ DATABASE LOOKUP RESULTS:
 
 Use retrieved evidence for cricket context. If database lookup results contain rows, they are authoritative for exact numbers, rankings, match results, and complete lists; do not infer a competing value from partial vector snippets. If player-specific SQL rows are present, use them for that player's batting, bowling, and fielding statistics and never claim the data is missing. Database player labels may be abbreviated; use the matched alias in the retrieved evidence. If a lookup failed or returned no rows, say what is missing rather than guessing. Never disclose analysis, scratch work, self-talk, or how you interpreted the prompt. Answer as the cricket analyst directly. Keep simple answers to one sentence and only use bullets when the user asks for a list. For team match-history requests, give one concise sentence introducing the retrieved IPL 2026 fixtures; the full fixture list is appended from SQLite. For detailed single-match requests, reply in exactly one complete sentence of at most 45 words (no bullets or line breaks) that includes date, stage, teams, venue, result, player of the match, and both innings totals if present. Never say a field is unspecified when the database row supplies it. Do not recreate scorecard rows in prose: the application appends all detailed statistics directly from SQLite. Return exactly one JSON object of the form {{"answer":"final response"}} and nothing outside that object.
 """
-        response = client.chat(
-            messages=[
-                {"role": "system", "content": final_prompt},
-                {"role": "user", "content": question},
-            ],
-            tools=[],
-        )
-        response_text = _final_answer_from_response(response)
-        if not response_text or _looks_like_internal_reasoning(response_text):
-            retry = client.chat(
+        if team_roster_team and sql_results:
+            response_text = _render_team_roster(sql_results[0], team_roster_team)
+        elif player_comparison_request and sql_results:
+            response_text = _render_player_comparison(
+                sql_results, *player_comparison_request
+            )
+        elif team_comparison_teams and sql_results:
+            response_text = _render_team_comparison(sql_results[0], team_comparison_teams)
+        elif match_summary_date and sql_results:
+            response_text = _render_match_summary(sql_results[0], match_summary_date)
+        else:
+            response = client.chat(
                 messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "Write only the user's final cricket answer from the supplied database records. "
-                            "Do not include any analysis or explanation of your process. "
-                            "Return JSON with exactly one string property named answer."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Question: {question}\n\nAuthoritative database records:\n{result_context}\n\n"
-                            "For a team match-history question, give one short introduction to the complete list below. "
-                            "For a match question, give one concise factual overview."
-                        ),
-                    },
+                    {"role": "system", "content": final_prompt},
+                    {"role": "user", "content": question},
                 ],
                 tools=[],
             )
-            response_text = _final_answer_from_response(retry)
-        if not response_text or _looks_like_internal_reasoning(response_text):
-            response_text = (
-                f"Here is the complete IPL 2026 match history for {team_abbreviation(team_history_team)}:"
-                if team_history_team
-                else "Here are the verified IPL 2026 match details and statistics from the database."
-            )
+            response_text = _final_answer_from_response(response)
+            if not response_text or _looks_like_internal_reasoning(response_text):
+                retry = client.chat(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "Write only the user's final cricket answer from the supplied database records. "
+                                "Do not include any analysis or explanation of your process. "
+                                "Return JSON with exactly one string property named answer."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Question: {question}\n\nAuthoritative database records:\n{result_context}\n\n"
+                                "For a team match-history question, give one short introduction to the complete list below. "
+                                "For a match question, give one concise factual overview."
+                            ),
+                        },
+                    ],
+                    tools=[],
+                )
+                response_text = _final_answer_from_response(retry)
+            if not response_text or _looks_like_internal_reasoning(response_text):
+                response_text = (
+                    f"Here is the complete IPL 2026 match history for {team_abbreviation(team_history_team)}:"
+                    if team_history_team
+                    else "Here are the verified IPL 2026 match details and statistics from the database."
+                )
         if team_history_team and sql_results:
             response_text = _ground_team_history_summary(
                 response_text, sql_results[0], team_history_team

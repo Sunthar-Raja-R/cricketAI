@@ -6,15 +6,34 @@ import json
 import sqlite3
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
-from cricket_assistant.ai_engine import _stat_leader_query, _stat_leader_request
+from cricket_assistant.ai_engine import (
+    _known_unavailable_data_response,
+    _match_summary_date,
+    _match_summary_query,
+    _player_comparison_queries,
+    _player_comparison_request,
+    _render_match_summary,
+    _render_player_comparison,
+    _render_team_roster,
+    _render_team_comparison,
+    _stat_leader_query,
+    _stat_leader_request,
+    _team_roster_query,
+    _team_roster_request,
+    _team_comparison_query,
+    _team_comparison_request,
+    _team_season_summary_request,
+    answer_question,
+)
 from cricket_assistant.data_store import DB_FILE
 from cricket_assistant.rag_retriever import RagRetriever
 from cricket_assistant.sql_agent import execute_readonly_query
 from cricket_assistant.team_names import TEAM_ABBREVIATIONS, TEAM_ALIASES
-from cricket_assistant.player_names import resolve_player_mentions
+from cricket_assistant.player_names import PLAYER_DISPLAY_NAMES, resolve_player_mentions
 from scripts.evaluate_analyst import _contains_value
 
 
@@ -156,6 +175,79 @@ class AnalystAuditTests(unittest.TestCase):
                 matches = [team for team in teams if RagRetriever._team_mentioned(alias, team)]
                 self.assertEqual(matches, [expected])
 
+    def test_team_player_list_uses_participant_records_not_season_summary(self) -> None:
+        question = "list all the players of team RCB"
+        team = _team_roster_request(question, self.frames["matches"])
+        self.assertEqual(team, "Royal Challengers Bengaluru")
+        self.assertIsNone(_team_season_summary_request(question, self.frames["matches"]))
+
+        result = json.loads(_team_roster_query(team))
+        self.assertNotIn("error", result)
+        expected = set()
+        for table, column in (
+            ("batters", "player"),
+            ("bowlers", "bowler"),
+            ("fielding_stats", "player"),
+        ):
+            expected.update(
+                self.frames[table].loc[
+                    self.frames[table]["team"].eq(team), column
+                ].dropna().astype(str)
+            )
+        self.assertEqual({row["player"] for row in result["rows"]}, expected)
+
+        answer = _render_team_roster(json.dumps(result), team)
+        listed = answer.split(": ", 1)[1].split(". This is not", 1)[0].split(", ")
+        expected_display_names = {PLAYER_DISPLAY_NAMES.get(name, name) for name in expected}
+        self.assertEqual(set(listed), expected_display_names)
+        self.assertIn("not a full official contracted-squad list", answer)
+
+        class StubClient:
+            model = "test-model"
+            embedding_model = "test-embedding"
+
+        with (
+            patch("cricket_assistant.ai_engine.OllamaClient", return_value=StubClient()),
+            patch("cricket_assistant.ai_engine._context_prompt", return_value="retrieved evidence"),
+        ):
+            actual_answer, _ = answer_question(
+                question,
+                self.frames["matches"],
+                self.frames["batters"],
+                self.frames["bowlers"],
+                fielding=self.frames["fielding_stats"],
+                teams=self.frames["team_stats"],
+            )
+        self.assertEqual(actual_answer, answer)
+
+    def test_team_comparison_returns_complete_season_records(self) -> None:
+        question = "Compare RCB and CSK's IPL 2026 season records."
+        teams = _team_comparison_request(question, self.frames["team_stats"])
+        self.assertEqual(
+            teams,
+            ["Chennai Super Kings", "Royal Challengers Bengaluru"],
+        )
+        answer = _render_team_comparison(_team_comparison_query(teams), teams)
+        self.assertIn("Chennai Super Kings: 14 matches, 6 wins, 8 losses", answer)
+        self.assertIn("Royal Challengers Bengaluru: 14 matches, 9 wins, 5 losses", answer)
+        self.assertIn("18 points", answer)
+        self.assertIn("net run rate 0.794", answer)
+
+    def test_match_summary_includes_exact_result_and_both_innings(self) -> None:
+        question = "What happened in the match on 2026-05-15?"
+        date = _match_summary_date(question)
+        self.assertEqual(date, "2026-05-15")
+        answer = _render_match_summary(_match_summary_query(date), date)
+        self.assertIn("Lucknow Super Giants won by 7 wickets", answer)
+        self.assertIn("Chennai Super Kings 187/5 (20.0 overs)", answer)
+        self.assertIn("Lucknow Super Giants 188/3 (16.4 overs)", answer)
+
+    def test_known_unavailable_data_is_reported_without_model_lookup(self) -> None:
+        question = "What was the exact pitch moisture before the match on 2026-05-15?"
+        answer = _known_unavailable_data_response(question)
+        self.assertIsNotNone(answer)
+        self.assertIn("not available", answer)
+
     def test_player_comparison_retrieves_both_entities_and_domains(self) -> None:
         retrieved = self.retriever.retrieve("Compare Virat Kohli and Shubman Gill")
         people = {
@@ -166,6 +258,49 @@ class AnalystAuditTests(unittest.TestCase):
         self.assertIn("V Kohli", people)
         self.assertIn("Shubman Gill", people)
         self.assertTrue({"batters", "fielding_stats", "match_batting"}.issubset({d.source for d in retrieved}))
+
+    def test_batting_comparison_uses_exact_database_rows(self) -> None:
+        question = "Compare Virat Kohli and Shubman Gill's batting statistics."
+        request = _player_comparison_request(
+            question,
+            (self.frames["batters"], ("player",)),
+            (self.frames["bowlers"], ("bowler",)),
+            (self.frames["fielding_stats"], ("player",)),
+            (self.frames["match_batting"], ("player",)),
+            (self.frames["match_bowling"], ("bowler",)),
+        )
+        self.assertIsNotNone(request)
+        players, sources = request
+        self.assertEqual(sources, ["batters"])
+        answer = _render_player_comparison(
+            _player_comparison_queries(players, sources), players, sources
+        )
+        self.assertIn("Shubman Gill", answer)
+        self.assertIn("732 runs", answer)
+        self.assertIn("average 45.75", answer)
+        self.assertIn("Virat Kohli", answer)
+        self.assertIn("675 runs", answer)
+        self.assertIn("average 56.25", answer)
+
+        class StubClient:
+            model = "test-model"
+            embedding_model = "test-embedding"
+
+        with (
+            patch("cricket_assistant.ai_engine.OllamaClient", return_value=StubClient()),
+            patch("cricket_assistant.ai_engine._context_prompt", return_value="retrieved evidence"),
+        ):
+            actual_answer, _ = answer_question(
+                question,
+                self.frames["matches"],
+                self.frames["batters"],
+                self.frames["bowlers"],
+                fielding=self.frames["fielding_stats"],
+                teams=self.frames["team_stats"],
+                match_batting=self.frames["match_batting"],
+                match_bowling=self.frames["match_bowling"],
+            )
+        self.assertEqual(actual_answer, answer)
 
     def test_cross_role_comparison_retrieves_both_players_where_available(self) -> None:
         retrieved = self.retriever.retrieve("Compare Virat Kohli and Jasprit Bumrah across available roles")
