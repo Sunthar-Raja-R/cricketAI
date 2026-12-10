@@ -111,9 +111,6 @@ st.markdown(
     [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] { line-height:1.7; }
     [data-testid="stChatInput"] { border-radius:12px; }
     [data-testid="stChatInput"] textarea { min-height:3.2rem; }
-    .analyst-intro { background:linear-gradient(120deg,#eaf4fb,#f7faff); border:1px solid #d7e8f5; border-radius:12px; padding:17px 20px; margin:0 0 14px; }
-    .analyst-intro strong { font:600 16px 'Space Grotesk',sans-serif; color:var(--ink); }
-    .analyst-intro p { margin:4px 0 0; color:var(--muted); font-size:13px; }
     .suggestion-label { color:var(--muted); font-size:11px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; margin:14px 0 6px; }
     [data-testid="stButton"] button[kind="secondary"] { border-color:#d6e3ee; color:#234867; background:#fff; }
     [data-testid="stButton"] button[kind="secondary"]:hover { border-color:#1769aa; color:#1769aa; background:#f5faff; }
@@ -535,12 +532,6 @@ elif section == "Match index":
 
 elif section == "Ask the analyst":
     heading("OLLAMA · IPL 2026", "The analyst", "Ask about match facts, player performance, team trends, or tactical ways to improve a side's chances.")
-    st.markdown(
-        '<div class="analyst-intro"><strong>Your IPL data, answered locally</strong>'
-        '<p>Ask in everyday language. Answers use local vector retrieval, read-only SQL for exact statistics, and follow-up context from this chat.</p></div>',
-        unsafe_allow_html=True,
-    )
-    st.caption("First-time setup: install Ollama, then run `ollama pull qwen3:4b` and `ollama pull nomic-embed-text`.")
     conversations = load_chat_conversations()
     conversation_ids = set(conversations["id"].astype(str)) if not conversations.empty else set()
     active_chat = st.session_state.get("analyst_chat_picker")

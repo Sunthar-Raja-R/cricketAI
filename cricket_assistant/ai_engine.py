@@ -267,6 +267,68 @@ def _team_match_history_request(question: str, matches: pd.DataFrame) -> str | N
     return mentioned[0] if len(mentioned) == 1 else None
 
 
+def _team_season_summary_request(
+    question: str, matches: pd.DataFrame, resolved_player: str | None = None
+) -> str | None:
+    """Route broad team overview questions to the authoritative season table."""
+    if resolved_player:
+        return None
+    if re.search(
+        r"\b(player|batter|batsman|bowler|fielder|catches|stumpings|run[ -]?outs?|"
+        r"innings?|over|scorecard|versus|vs\.?)\b|\b20\d{2}-\d{2}-\d{2}\b",
+        question,
+        re.I,
+    ):
+        return None
+    if not re.search(
+        r"\b(team|side|about|performance|form|record|stats?|statistics|season|"
+        r"played|matches|fixtures|results|wins?|won|loss(?:es)?|lost|points|standing|table)\b",
+        question,
+        re.I,
+    ):
+        return None
+    teams = set()
+    for column in ("team", "opponent"):
+        if column in matches.columns:
+            teams.update(str(value).strip() for value in matches[column].dropna().unique())
+    mentioned = [team for team in teams if RagRetriever._team_mentioned(question, team)]
+    return mentioned[0] if len(mentioned) == 1 else None
+
+
+def _team_season_summary_query(team: str) -> str:
+    safe_team = team.replace("'", "''")
+    return execute_readonly_query(
+        "SELECT * FROM team_stats "
+        f"WHERE team = '{safe_team}' COLLATE NOCASE"
+    )
+
+
+def _render_team_season_summary(result: str, team: str) -> str:
+    """Format a broad team answer exclusively from its season aggregate row."""
+    try:
+        payload = json.loads(result)
+        rows = payload.get("rows", [])
+    except (json.JSONDecodeError, AttributeError):
+        rows = []
+    if not rows or payload.get("error"):
+        return ""
+    row = rows[0]
+    label = team_abbreviation(row.get("team") or team)
+    matches_played = row.get("matches_played", "unknown")
+    wins = row.get("wins", "unknown")
+    losses = row.get("losses", "unknown")
+    ties = row.get("ties", "0")
+    no_results = row.get("no_results", "0")
+    points = row.get("points", "unknown")
+    runs = row.get("runs_scored", "unknown")
+    nrr = row.get("net_run_rate", "unknown")
+    return (
+        f"{label} played {matches_played} IPL 2026 matches, with {wins} wins, {losses} losses, "
+        f"{ties} ties, and {no_results} no-results; they earned {points} points, scored {runs} runs, "
+        f"and finished with a net run rate of {nrr}."
+    )
+
+
 def _team_match_history_query(team: str) -> str:
     safe_team = team.replace("'", "''")
     return execute_readonly_query(
@@ -751,11 +813,15 @@ def answer_question(
             (match_batting, ("player",)),
             (match_bowling, ("bowler",)),
         )
+        team_season_summary_team = _team_season_summary_request(
+            question, matches, resolved_player
+        )
         planner_prompt = f"""You are Boundary's IPL 2026 database query planner. Do not answer the cricket question.
 If a database lookup, exact statistic, ranking, comparison, match fact, or player list would help answer it, call query_ipl_database. If the retrieved context alone is enough for a general explanation, return NO_SQL without calling a tool.
 Use only a single read-only SELECT against this schema. All numeric columns may be TEXT; CAST them before numeric sorting or aggregation. Use canonical team names from this mapping: {_team_reference()}
 For overall batting leaders, use the `batters` table and `CAST(runs AS REAL)`. Never use `matches` for batter season runs. For per-team batting leaders use ROW_NUMBER() partitioned by `team` in `batters`.
 For fielding leaders, use `fielding_stats`, not `team_stats` or `batters`: rank `catches`, `stumpings`, or `run_outs` by their numeric value and return the player's team.
+For broad team overview/performance/record questions, use the single authoritative `team_stats` row, including `matches_played`, wins, losses, points, runs_scored, and net_run_rate. Do not estimate season match counts from partial retrieved match snippets.
 Player labels may be abbreviated in SQLite. Resolve these known names before writing SQL:
 {_player_reference()}
 For any match summary or full match-statistics request, retrieve the match's `matches` row (venue, result, stage, player of the match), all `innings`, `match_batting`, and `match_bowling` rows. Resolve follow-ups such as "that match" or "the final" using the conversation. If a date or match ID is known, use it for every query. Otherwise find the match ID from `matches` using the stage, then use that ID to query each other table. Issue separate tool calls for each table so no scorecard section is omitted.
@@ -769,6 +835,9 @@ Conversation for resolving follow-up references only:
             # planning problem. Still use the vector evidence above, then
             # retrieve every exact fixture row without relying on model SQL.
             sql_results = [_team_match_history_query(team_history_team)]
+            planner_message = {"content": "NO_SQL"}
+        elif team_season_summary_team:
+            sql_results = [_team_season_summary_query(team_season_summary_team)]
             planner_message = {"content": "NO_SQL"}
         elif resolved_player:
             sql_results = _player_profile_queries(resolved_player)
@@ -826,6 +895,12 @@ Conversation for resolving follow-up references only:
             scorecard_markdown = _render_team_match_history(sql_results[0], team_history_team)
             if scorecard_markdown:
                 result_context = scorecard_markdown
+        elif team_season_summary_team and sql_results:
+            summary = _render_team_season_summary(
+                sql_results[0], team_season_summary_team
+            )
+            if summary:
+                result_context = summary
         elif match_detail_request:
             # Ground short follow-ups in the vector-retrieved match first. The
             # prior answer's date is a final key-recovery fallback; SQL then
@@ -900,6 +975,12 @@ Use retrieved evidence for cricket context. If database lookup results contain r
             response_text = _ground_team_history_summary(
                 response_text, sql_results[0], team_history_team
             )
+        if team_season_summary_team and sql_results:
+            grounded_summary = _render_team_season_summary(
+                sql_results[0], team_season_summary_team
+            )
+            if grounded_summary:
+                response_text = grounded_summary
         if stat_leader_request and sql_results:
             response_text = _ground_stat_leader_answer(
                 response_text, sql_results[0], stat_leader_request
